@@ -1,0 +1,17 @@
+name: Ran it on another operator's data
+description: Tell us how ltds-check did on a publication we haven't tested
+labels: [data]
+body:
+  - type: input
+    id: data
+    attributes:
+      label: Operator, licence area and publication date
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened?
+      description: Paste the command-line summary. Did it load? Any findings that look wrong?
+    validations:
+      required: true

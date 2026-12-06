@@ -1,0 +1,23 @@
+name: False alarm or missed problem
+description: A check flagged something that is fine, or missed something that isn't
+labels: [accuracy]
+body:
+  - type: input
+    id: check
+    attributes:
+      label: Check code
+      placeholder: e.g. LINE-003
+  - type: input
+    id: data
+    attributes:
+      label: Which publication?
+      placeholder: e.g. NGED West Midlands, November 2026
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What did ltds-check say, and what is actually the case?
+      description: Name the substation, breaker or line. If you know why the value is legitimate, say so; it helps tune the threshold.
+    validations:
+      required: true

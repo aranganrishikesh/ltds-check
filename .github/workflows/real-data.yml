@@ -1,0 +1,46 @@
+name: Real data
+
+# Runs ltds-check on published network models every Monday, and when started by hand,
+# and tries pandapower's CIM import on the same files. Reports are kept as build artifacts.
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  nged:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        area: [west-midlands, east-midlands, south-wales, south-west]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e . "pandapower[converter]"
+      - name: Download NGED ${{ matrix.area }}
+        run: |
+          url=$(python - <<'PY'
+          import json, urllib.request
+          meta = json.load(urllib.request.urlopen("https://connecteddata.nationalgrid.co.uk/api/3/action/package_show?id=ltds-common-information-model"))
+          for r in meta["result"]["resources"]:
+              if r["url"].endswith("ltds-cim-${{ matrix.area }}.zip"):
+                  print(r["url"])
+          PY
+          )
+          curl -fsSL "$url" -o area.zip
+      - name: ltds-check
+        run: ltds-check area.zip -o report-${{ matrix.area }}
+      - name: pandapower import
+        continue-on-error: true
+        run: python tools/pandapower_check.py area.zip | tee report-${{ matrix.area }}/pandapower.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report-${{ matrix.area }}
+          path: report-${{ matrix.area }}/

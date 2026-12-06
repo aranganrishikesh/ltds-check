@@ -1,0 +1,13 @@
+# Network data: download it from the operator, don't commit it
+data/
+*.zip
+ltds-check-report/
+report*/
+# Python
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.venv/
