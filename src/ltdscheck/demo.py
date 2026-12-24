@@ -27,6 +27,7 @@ class _Net:
         self.sc: list[str] = []
         self.scr: list[str] = []
         self.cap: list[str] = []
+        self.series: dict[tuple, str] = {}
         self.n = 0
 
     def obj(self, name: str, cls: str, into: list | None = None, oid: str = "", ns: str = "cim", **attrs) -> str:
@@ -55,10 +56,17 @@ class _Net:
         return self.obj(f"T{seq}", "Terminal", ACDCTerminal__sequenceNumber=seq, Terminal__ConductingEquipment="@" + eq,
                         Terminal__ConnectivityNode="@" + node)
 
-    def limit(self, term: str, kind: str, cls: str, value: float) -> None:
+    def limit(self, term: str, kind: str, cls: str, seasons: tuple[float, float, float, float]) -> None:
+        """A limit whose values are in a shared seasonal series, which is how NGED publishes them."""
+        key = (cls, seasons)
+        if key not in self.series:
+            self.series[key] = self.obj("4season_" + "_".join(map(str, seasons)), f"{cls}Series", ns="gb")
+            for i, (name, v) in enumerate(zip(("Spring", "Summer", "Autumn", "Winter"), seasons), 1):
+                self.obj(name, f"{cls}DataPoint", ns="gb", **{f"{cls}DataPoint__intervalNumber": i, f"{cls}DataPoint__normalValue": v,
+                                                              f"{cls}DataPoint__{cls}Series": "@" + self.series[key]})
         s = self.obj("Limits", "OperationalLimitSet", OperationalLimitSet__Terminal="@" + term)
         self.obj("Normal", cls, OperationalLimit__OperationalLimitSet="@" + s, OperationalLimit__OperationalLimitType="@" + kind,
-                 **{f"{cls}__normalValue": value})
+                 **{f"{cls}__{cls}Series": "@" + self.series[key]})
 
 
 def _build(future: bool) -> dict[str, bytes]:
@@ -111,7 +119,7 @@ def _build(future: bool) -> dict[str, bytes]:
             net.obj(f"{name} W{i}", "PowerTransformerEnd", PowerTransformerEnd__PowerTransformer="@" + t, TransformerEnd__Terminal="@" + term,
                     TransformerEnd__endNumber=i, PowerTransformerEnd__ratedS=100.0, PowerTransformerEnd__ratedU=float(u),
                     PowerTransformerEnd__r=round(xx / 25, 5), PowerTransformerEnd__x=round(xx, 5))
-        net.limit(t1, normal, "ApparentPowerLimit", mva)
+        net.limit(t1, normal, "ApparentPowerLimit", (mva,) * 4)
 
     def line(name: str, u: int, n1: str, n2: str, km: float) -> tuple[float, float]:
         cable = u == 11 or rng.random() < 0.4
@@ -123,7 +131,8 @@ def _build(future: bool) -> dict[str, bytes]:
         t1 = net.term(ln, n1, 1)
         net.term(ln, n2, 2)
         if rng.random() < 0.93:
-            net.limit(t1, normal, "CurrentLimit", rng.choice((400.0, 530.0, 645.0)))
+            amps = rng.choice((400.0, 530.0, 645.0))
+            net.limit(t1, normal, "CurrentLimit", (round(0.95 * amps), round(0.88 * amps), round(0.95 * amps), amps))
         return r * km / (u * u / _BASE_MVA), x * km / (u * u / _BASE_MVA)
 
     def demand(gid: str, name: str, firm: float) -> None:

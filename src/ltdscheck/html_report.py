@@ -9,8 +9,8 @@ from . import __version__
 from .checks import DUTY_ATTENTION, Result
 
 LABEL = {"error": "Error", "warning": "Check", "info": "Info"}
-CLASS_NAMES = {"Substation": "substations", "PowerTransformer": "transformers", "ACLineSegment": "line sections", "Breaker": "breakers",
-               "BusbarSection": "busbar sections", "DemandGroup": "demand groups", "BusbarGroup": "busbar groups"}
+CLASS_NAMES = {"Substation": "substation", "PowerTransformer": "transformer", "ACLineSegment": "line section", "Breaker": "breaker",
+               "BusbarSection": "busbar section", "DemandGroup": "demand group", "BusbarGroup": "busbar group"}
 FAULT_NAMES = {"threePhase": "3-phase", "singlePhase": "1-phase"}
 MAX_ROWS = 3000   # per table; the CSV files always hold everything
 TOP = 15
@@ -229,7 +229,7 @@ def _tables(r: Result) -> str:
                ["Demand group", "Season", "Firm MVA", "Max load MVA", "Headroom MVA", "Forecast load MVA", "Forecast headroom MVA"],
                [[_e(h.demand_group), _e(h.season), _n(h.firm_mva), _n(h.max_load_mva), _signed(h.headroom_mva), _n(h.forecast_load_mva),
                  _signed(h.forecast_headroom_mva)] for h in r.headroom[:MAX_ROWS]], 2, len(r.headroom)),
-        _table("Transformers", "Rating is the lowest forward operational limit. Impedance is on that rating, or on ratedS where there is no limit.",
+        _table("Transformers", "Rating is the lowest seasonal limit in the normal power direction. Impedance is on that rating.",
                ["Transformer", "Substation", "HV kV", "LV kV", "Rating MVA", "ratedS MVA", "Impedance %"],
                [[_e(t.transformer), _e(t.substation), "" if t.hv_kv is None else f"{t.hv_kv:g}", "" if t.lv_kv is None else f"{t.lv_kv:g}",
                  _n(t.limit_mva), _n(t.rated_s_mva), _n(t.z_percent)] for t in r.transformers[:MAX_ROWS]], 2, len(r.transformers)),
@@ -298,7 +298,7 @@ def _changes(r: Result) -> str:
     for verb, group in (("Added", c.added), ("Removed", c.removed)):
         for cls, names in group.items():
             more = f" and {len(names) - 8:,} more" if len(names) > 8 else ""
-            items.append(f"<li><b>{verb}: {len(names):,} {CLASS_NAMES.get(cls, cls)}</b> <span class=muted>{_e(', '.join(names[:8]) + more)}</span></li>")
+            items.append(f"<li><b>{verb}: {_plural(len(names), CLASS_NAMES.get(cls, cls))}</b> <span class=muted>{_e(', '.join(names[:8]) + more)}</span></li>")
     if not items:
         items.append("<li>No equipment added or removed.</li>")
     table = _table("Busbars whose fault level changes by 5% or more", "Matched by id between the two models.", ["Node", "kV", "Now kA", "Future kA", "Change"],

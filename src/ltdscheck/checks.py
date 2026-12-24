@@ -89,7 +89,7 @@ class TransformerRow:
     rated_s_mva: float | None      # PowerTransformerEnd.ratedS as published
     limit_mva: float | None        # lowest forward operational limit on the HV winding
     limit_max_mva: float | None    # highest one, when there are several (seasons, cyclic ratings)
-    z_percent: float | None        # impedance on limit_mva (on ratedS when there is no limit); two windings only
+    z_percent: float | None        # impedance on limit_mva (on ratedS when there is no limit and it looks real); two windings only
 
 
 @dataclass
@@ -150,19 +150,28 @@ def _breaker_ratings(a: dict[str, str]) -> tuple[float | None, float | None, flo
 
 
 def _limits_by_equipment(model: Model) -> dict[tuple[str, str], list[tuple[float, str]]]:
-    """Forward operational limits: (equipment id, terminal id or '') -> [(value, 'MVA' or 'A')]."""
+    """Forward operational limits: (equipment id, terminal id or '') -> [(value, 'MVA' or 'A')].
+
+    A limit either holds its own value or points to a series with one value per season. NGED shares
+    each series between every item with the same ratings.
+    """
     out: dict[tuple[str, str], list[tuple[float, str]]] = defaultdict(list)
     for cls, unit in (("ApparentPowerLimit", "MVA"), ("CurrentLimit", "A")):
+        seasons: dict[str, list[float]] = defaultdict(list)
+        for _k, a in model.of(f"{cls}DataPoint"):
+            seasons[a.get(f"{cls}DataPoint.{cls}Series", "")].append(
+                _float(a.get(f"{cls}DataPoint.normalValue")) or _float(a.get(f"{cls}DataPoint.value")) or 0)
         for _k, a in model.of(cls):
-            v = _float(a.get(f"{cls}.normalValue")) or _float(a.get(f"{cls}.value"))
+            own = _float(a.get(f"{cls}.normalValue")) or _float(a.get(f"{cls}.value"))
+            values = [v for v in ([own] if own else seasons.get(a.get(f"{cls}.{cls}Series", ""), [])) if v > 0]
             kind = model.get(a.get("OperationalLimit.OperationalLimitType"))
-            if not v or v <= 0 or kind.get("OperationalLimitType.transformerReverseFlow") == "true":
+            if not values or kind.get("OperationalLimitType.transformerReverseFlow") == "true":
                 continue
             ls = model.get(a.get("OperationalLimit.OperationalLimitSet"))
             term = ls.get("OperationalLimitSet.Terminal", "")
             eq = model.get(term).get("Terminal.ConductingEquipment") or ls.get("OperationalLimitSet.Equipment")
             if eq:
-                out[(eq, term)].append((v, unit))
+                out[(eq, term)].extend((v, unit) for v in values)
     return out
 
 
@@ -260,11 +269,23 @@ def check_lines(model: Model) -> list[Finding]:
 
 # ---------------------------------------------------------------- transformers
 
+def _study_base(model: Model) -> tuple[str, int, int] | None:
+    """(ratedS, how many windings have it, all windings) when nearly every winding shares one ratedS."""
+    ends = list(model.of("PowerTransformerEnd"))
+    rated = Counter(v for _k, a in ends if (v := a.get("PowerTransformerEnd.ratedS")))
+    if len(ends) > 10 and rated:
+        value, n = rated.most_common(1)[0]
+        if n / len(ends) > 0.9:
+            return value, n, len(ends)
+    return None
+
+
 def transformer_table(model: Model, topo: Topology) -> list[TransformerRow]:
     ends: dict[str, list[dict]] = defaultdict(list)
     for _k, a in model.of("PowerTransformerEnd"):
         ends[a.get("PowerTransformerEnd.PowerTransformer", "")].append(a)
     limits = _limits_by_equipment(model)
+    rated_s_is_real = not _study_base(model)
     rows = []
     for t, _a in model.of("PowerTransformer"):
         es = sorted(ends.get(t, []), key=lambda e: (_float(e.get("TransformerEnd.endNumber")) or 9,
@@ -281,7 +302,7 @@ def transformer_table(model: Model, topo: Topology) -> list[TransformerRow]:
                     mva.append(math.sqrt(3) * u * v / 1000)
             if mva:
                 break
-        base = min(mva) if mva else rated
+        base = min(mva) if mva else rated if rated_s_is_real else None
         z = None
         if len(es) == 2 and base and len(volts) == 2:
             # r and x may be given on either winding, each in ohms at that winding's own voltage
@@ -297,14 +318,14 @@ def transformer_table(model: Model, topo: Topology) -> list[TransformerRow]:
 def check_transformers(model: Model, topo: Topology, rows: list[TransformerRow]) -> list[Finding]:
     out = []
     ends = list(model.of("PowerTransformerEnd"))
-    rated = Counter(v for _k, a in ends if (v := a.get("PowerTransformerEnd.ratedS")))
-    if len(ends) > 10 and rated:
-        value, n = rated.most_common(1)[0]
-        if n / len(ends) > 0.9:
-            out.append(Finding("TX-001", WARNING, "Almost every transformer has the same rated power",
-                               f"{n} of {len(ends)} transformer windings have ratedS = {value} MVA. That is usually the "
-                               "study's calculation base, not the nameplate rating, so percentage impedance worked out "
-                               "from ratedS is wrong. The transformer table uses the operational limits instead.", n))
+    if base := _study_base(model):
+        value, n, total = base
+        out.append(Finding("TX-001", WARNING, "Almost every transformer has the same rated power",
+                           f"{n} of {total} transformer windings have ratedS = {value} MVA. That is usually the "
+                           "study's calculation base, not the nameplate rating, so percentage impedance worked out "
+                           "from ratedS is wrong. "
+                           + ("The transformer table uses the operational limits instead." if any(r.limit_mva for r in rows)
+                              else "This model has no operational limits to use instead."), n))
     missing = [k for k, a in ends if not _float(a.get("PowerTransformerEnd.ratedU")) or _float(a.get("PowerTransformerEnd.x")) is None]
     if missing:
         out.append(Finding("TX-002", ERROR, "Transformer windings missing rated voltage or reactance",
@@ -521,19 +542,23 @@ def _seasonal(model: Model) -> tuple[dict, dict]:
     """(firm capacity, maximum load) as {(group id, season): value}.
 
     NGED uses DemandGroup / MaxNonCoincidentLoad; the 2024 Ofgem profile uses BusbarGroup / MaximumLoading.
+    Values are winter and summer, or one for the whole year. Both are MVA, so the power factor published
+    beside the load must not be applied to it.
     """
     firm, load = {}, {}
+    seasons = ("Winter", "Summer", "")
     for _k, a in model.of("FirmCapacity"):
         g = a.get("FirmCapacity.DemandGroup") or a.get("FirmCapacity.BusbarGroup")
-        for season in ("Winter", "Summer"):
+        for season in seasons:
             if g and (v := _float(a.get("FirmCapacity.firmCapacity" + season))) is not None:
-                firm[g, season] = v
+                firm[g, season or "Annual"] = v
     for cls in ("MaxNonCoincidentLoad", "MaximumLoading"):
         for _k, a in model.of(cls):
             g = a.get(f"{cls}.DemandGroup") or a.get(f"{cls}.BusbarGroup")
-            for season in ("Winter", "Summer"):
+            for season in seasons:
                 if g and (v := _float(a.get(f"{cls}.maxLoading{season}"))) is not None:
-                    load[g, season] = max(v, load.get((g, season), v))
+                    key = (g, season or "Annual")
+                    load[key] = max(v, load.get(key, v))
     return firm, load
 
 
@@ -585,17 +610,20 @@ def usability(model: Model, transformers: list[TransformerRow]) -> list[Usabilit
         r, x = _float(a.get("ACLineSegment.r")), _float(a.get("ACLineSegment.x"))
         return r is not None and r >= 0 and x is not None and x > 0
 
+    # An operator can leave a whole profile out: NGED's future models have no switchgear ratings, fault
+    # levels or firm capacity. That is a gap in what was published, not values that can't be used.
+    has_ratings, has_demand = any(r[0] or r[1] for r in ratings), bool(firm_groups and load_groups)
     rows = [
         UsabilityRow("Line impedance", sum(map(line_ok, lines)), len(lines), "r and x present and physical"),
         UsabilityRow("Line thermal rating", sum(k in limited for k in model.ids("ACLineSegment")), len(lines), "at least one operational limit"),
         UsabilityRow("Transformer rating", sum(t.limit_mva is not None for t in transformers), len(transformers), "from operational limits, not ratedS"),
         UsabilityRow("Breaker continuous rating", sum((_float(a.get("Switch.ratedCurrent")) or 0) > PLACEHOLDER_SWITCH_CURRENT_A for a in breakers),
                      len(breakers), "above the 1 A placeholder"),
-        UsabilityRow("Breaker breaking rating", sum(r[0] is not None for r in ratings), len(breakers), "present"),
+        UsabilityRow("Breaker breaking rating", sum(r[0] is not None for r in ratings), len(breakers) if has_ratings else 0, "present"),
         UsabilityRow("Breaker making rating", sum(bool(r[1]) and not _make_break_suspect(r[0], r[1]) for r in ratings),
-                     len(breakers), "present and about 2.5 x breaking"),
-        UsabilityRow("Busbar fault level", sum(n in results for n in busbars), len(busbars), "a published result at the busbar"),
-        UsabilityRow("Demand group headroom", len(firm_groups & load_groups), len(firm_groups | load_groups), "both firm capacity and maximum load"),
+                     len(breakers) if has_ratings else 0, "present and about 2.5 x breaking"),
+        UsabilityRow("Busbar fault level", sum(n in results for n in busbars), len(busbars) if results else 0, "a published result at the busbar"),
+        UsabilityRow("Demand group headroom", len(firm_groups & load_groups), len(firm_groups | load_groups) if has_demand else 0, "both firm capacity and maximum load"),
     ]
     return [r for r in rows if r.total]
 

@@ -53,17 +53,24 @@ the network operator.
 ## Transformer ratings and impedance
 
 `ratedS` is often the study's calculation base, so the rating is taken from the operational limits on
-the highest-voltage winding instead, leaving out reverse-power-flow limits. Where there are several
-(seasons, or cyclic ratings) the lowest is used. Current limits are converted with √3 · U · I.
+the highest-voltage winding instead, leaving out reverse-power-flow limits. Limits can be single values
+or a series with one value per season; where there are several, the lowest is used. Current limits are converted with √3 · U · I.
 
 Percentage impedance = 100 · S · Σ(Z / U²), adding both windings, each with its own rated voltage. It
 is worked out for two-winding transformers only.
+
+## Demand headroom
+
+Headroom = firm capacity − maximum load, for each season (or for the year, where one value is published).
+Ofgem's LTDS data exchange specification gives both in MVA, so they are compared directly. The power
+factor published beside the load is for working out MW and MVAr; it isn't applied here.
 
 ## How much of the data can be used
 
 The report counts, for each kind of value, how many items have one that is present and believable: for
 example breakers whose continuous rating isn't the 1 A placeholder. It says nothing about whether the
-believable values are right.
+believable values are right. Kinds that a file leaves out altogether are not listed: NGED's future-year
+models, for example, have no switchgear ratings, fault levels or firm capacity by design.
 
 ## Comparing with a future model
 

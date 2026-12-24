@@ -68,6 +68,44 @@ def test_lowest_forward_limit_wins_and_reverse_is_ignored(tmp_path):
     assert _with_limit(c, 100.0, cls="CurrentLimit").limit_mva == pytest.approx(5.716, abs=0.001)  # sqrt3 * 33 kV * 100 A
 
 
+def test_seasonal_limit_series(tmp_path):
+    """NGED's layout: the limit has no value of its own, only a link to a shared series of seasonal values."""
+    f = files()
+    f["EQ.xml"] = f["EQ.xml"].replace(
+        b"<cim:ApparentPowerLimit.normalValue>10.0</cim:ApparentPowerLimit.normalValue>",
+        b'<gb:ApparentPowerLimit.ApparentPowerLimitSeries rdf:resource="#_ser"/>')
+    points = "".join(obj(f"{cls}DataPoint", f"{cls}{i}", str(i), **{f"gb__{cls}DataPoint__normalValue": v, f"gb__{cls}DataPoint__{cls}Series": f"#{ser}"})
+                     for cls, ser, values in (("ApparentPowerLimit", "ser", (12.0, 9.0, 12.0, 15.0)), ("CurrentLimit", "amps", (380, 350, 380, 400)))
+                     for i, v in enumerate(values, 1))
+    line = (obj("OperationalLimitSet", "ls", "Line", OperationalLimitSet__Terminal="#t_l1a")
+            + obj("CurrentLimit", "cl", "Line", OperationalLimit__OperationalLimitSet="#ls", gb__CurrentLimit__CurrentLimitSeries="#amps"))
+    f["EQ.xml"] = f["EQ.xml"].replace(b"</rdf:RDF>", (points + line).encode() + b"</rdf:RDF>")
+    write_model(tmp_path, **{k[:-4]: v for k, v in f.items()})
+    r = lc.run_models(lc.load(str(tmp_path)))[0]
+    t = r.transformers[0]
+    assert (t.limit_mva, t.limit_max_mva) == (9.0, 15.0)
+    assert t.z_percent == pytest.approx(9.01, abs=0.01)
+    assert "LINE-005" not in by_code(r)
+
+
+def test_no_percent_impedance_on_the_study_base(tmp_path):
+    f = files()
+    text = f["EQ.xml"].replace(b"ApparentPowerLimit.normalValue", b"ApparentPowerLimit.other")
+    more = "".join(obj("PowerTransformerEnd", f"x{i}", f"X{i}", PowerTransformerEnd__ratedS=100.0, PowerTransformerEnd__ratedU=11.0,
+                       PowerTransformerEnd__x=1.0) for i in range(12))
+    f["EQ.xml"] = text.replace(b"</rdf:RDF>", more.encode() + b"</rdf:RDF>")
+    write_model(tmp_path, **{k[:-4]: v for k, v in f.items()})
+    r = lc.run_models(lc.load(str(tmp_path)))[0]
+    assert r.transformers[0].z_percent is None
+    assert "no operational limits" in by_code(r)["TX-001"].detail
+
+
+def test_profiles_left_out_are_not_called_unusable(mini_dir):
+    existing, future = lc.run_models(lc.load(str(mini_dir)))
+    assert {"Breaker breaking rating", "Busbar fault level", "Demand group headroom"} <= {u.what for u in existing.usability}
+    assert future.usability == []
+
+
 def test_winding_connected_at_wrong_voltage(tmp_path):
     f = files()
     f["EQ.xml"] = f["EQ.xml"].replace(b"ratedU>33.0<", b"ratedU>132.0<")
@@ -145,6 +183,15 @@ def test_forecast_headroom(mini):
     assert summer.forecast_date == "2027-04-01"
     f = by_code(mini)["CAP-002"]
     assert f.count == 1 and f.examples[0]["season"] == "summer"
+
+
+def test_one_value_for_the_whole_year(tmp_path):
+    f = {k: v for k, v in files().items() if "FUTURE" not in k}
+    for name in ("maxLoading", "firmCapacity"):
+        f["SYSCAP.xml"] = f["SYSCAP.xml"].replace(f"{name}Winter".encode(), name.encode()).replace(f".{name}Summer".encode(), b".unused")
+    write_model(tmp_path, **{k[:-4]: v for k, v in f.items()})
+    rows = lc.run_models(lc.load(str(tmp_path)))[0].headroom
+    assert [(h.season, h.headroom_mva) for h in rows] == [("annual", -1.0)]
 
 
 def test_partial_future_model_is_not_compared(mini_dir):
