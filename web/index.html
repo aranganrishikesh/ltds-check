@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<!-- connect-src 'self' is the privacy promise, enforced by the browser: this page can't send anything to another site. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval' '__REPORT_SCRIPT_HASH__'; worker-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-src blob:; form-action 'none'; base-uri 'none'">
+<title>ltds-check: check GB network models in your browser</title>
+<meta name="description" content="Free engineering checks for GB LTDS CIM network models: switchgear duty, demand headroom, fault levels and data quality. Runs in your browser; files stay on your computer.">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header><div class="in">
+<h1>ltds-check</h1>
+<p>Drop in a network operator's LTDS CIM download and get a report on switchgear duty, demand headroom, fault levels and which data you can trust.</p>
+</div></header>
+<main>
+<section id="start">
+  <label id="drop" for="files">
+    <b>Drop LTDS CIM files here, or choose them</b>
+    <span>.zip or .xml. Your files stay on this computer: the checks run inside this page.</span>
+    <input id="files" type="file" accept=".zip,.xml" multiple>
+  </label>
+  <p class="or">No file to hand? <button id="demo" type="button">See a report on an invented network</button></p>
+</section>
+<p id="status" role="status" aria-live="polite"></p>
+<section id="done" hidden>
+  <div class="bar"><b id="what"></b><span class="grow"></span>
+    <a id="get-html" download="ltds-check.html">Save report</a><a id="get-all" download="ltds-check-report.zip">Save everything (CSV, JSON)</a>
+    <button id="again" type="button">Check another file</button></div>
+  <iframe id="report" title="ltds-check report" sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"></iframe>
+</section>
+<section id="help">
+  <h2>Where to get a model</h2>
+  <p>Each GB distribution network operator publishes LTDS CIM files on its open data portal. The <a href="https://github.com/aranganrishikesh/ltds-check#where-to-get-the-data">list of portals</a> is in the README.</p>
+  <h2>Reading the results</h2>
+  <p>The report compares an operator's published figures with each other. A finding is a question to ask the operator, not proof of a problem. <a href="https://github.com/aranganrishikesh/ltds-check/blob/main/docs/CHECKS.md">What each check means</a></p>
+  <p>Free and open source: <a href="https://github.com/aranganrishikesh/ltds-check">code and issues on GitHub</a>. For very large models, or to script it, use the command-line version.</p>
+</section>
+</main>
+<script src="app.js"></script>
+</body>
+</html>

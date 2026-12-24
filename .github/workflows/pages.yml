@@ -1,0 +1,52 @@
+name: Web version
+
+# Publishes the browser version to GitHub Pages.
+# Turn it on once: Settings > Pages > Source: GitHub Actions, then
+# Settings > Secrets and variables > Actions > Variables: PUBLISH_WEB = true
+on:
+  push:
+    branches: [main]
+    paths: [web/**, src/**, tools/build_web.py, .github/workflows/pages.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: vars.PUBLISH_WEB == 'true'
+    runs-on: ubuntu-latest
+    env:
+      PYODIDE: 314.0.8
+      PYODIDE_SHA256: 9a52704e0ae5b07aaacb8e4fed9f1658e8024694a078695ea45ac79dee4cefcb
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Get Pyodide
+        run: |
+          npm pack "pyodide@$PYODIDE" --silent
+          echo "$PYODIDE_SHA256  pyodide-$PYODIDE.tgz" | sha256sum --check
+          mkdir runtime && tar xzf "pyodide-$PYODIDE.tgz" -C runtime
+      - run: python tools/build_web.py --pyodide runtime/package --out site
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v5

@@ -11,3 +11,8 @@ build/
 dist/
 .pytest_cache/
 .venv/
+# Web version build
+site/
+package/
+runtime/
+*.tgz

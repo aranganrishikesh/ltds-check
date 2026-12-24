@@ -7,6 +7,7 @@ import pytest
 from conftest import about, doc, files, obj, term
 
 import ltdscheck as lc
+from ltdscheck.browser import check as browser_check
 from ltdscheck.cli import main
 from ltdscheck.demo import demo_zip
 from ltdscheck.report import to_markdown, write
@@ -198,6 +199,12 @@ def test_csv_cells_cannot_become_formulas(mini_dir, tmp_path):
     path = next((tmp_path / "out").glob("*switchgear-duty.csv"))
     rows = list(csv.DictReader(io.StringIO(path.read_text(encoding="utf-8-sig"))))
     assert rows[0]["breaker"].startswith("'=cmd")
+
+
+def test_browser_entry_point(mini_dir):
+    r = browser_check(str(mini_dir))
+    assert r["title"] == "TEST · existing · 2026-10-15 and 1 more"
+    assert r["html"].startswith("<!DOCTYPE html>") and r["zip"][:2] == b"PK"
 
 
 # ---- command line and errors
