@@ -74,7 +74,12 @@ models, for example, have no switchgear ratings, fault levels or firm capacity b
 
 ## Comparing with a future model
 
-Objects are matched by their id. A future file that isn't a full network model (fewer than half the
+Objects are matched by their id. Some come back under a new id, because equipment is replaced or part of
+the network is modelled again; those are matched by name, as long as only one unmatched item on each side
+has it. The report says how many were.
+
+Ratings are compared for transformers and lines (lowest seasonal limit) and breakers (three-phase breaking
+rating), where both models publish them. A future file that isn't a full network model (fewer than half the
 nodes of the existing one) is used for the demand forecast but not compared.
 
 ## Fault-result consistency (FL-000, FL-001)

@@ -301,10 +301,17 @@ def _changes(r: Result) -> str:
             items.append(f"<li><b>{verb}: {_plural(len(names), CLASS_NAMES.get(cls, cls))}</b> <span class=muted>{_e(', '.join(names[:8]) + more)}</span></li>")
     if not items:
         items.append("<li>No equipment added or removed.</li>")
-    table = _table("Busbars whose fault level changes by 5% or more", "Matched by id between the two models.", ["Node", "kV", "Now kA", "Future kA", "Change"],
+    if c.renewed:
+        same = ", ".join(_plural(n, CLASS_NAMES.get(cls, cls)) for cls, n in c.renewed.items())
+        items.append(f"<li><b>Same name, new id: {_e(same)}</b> <span class=muted>Treated as the same item, not as added and removed.</span></li>")
+    ratings = _table("Equipment whose rating changes", "Lowest seasonal rating for transformers and lines, breaking rating for breakers. "
+                     "A new id often means the item itself is replaced.", ["Equipment", "Kind", "New id", "Unit", "Now", "Future", "Change"],
+                     [[_e(x["name"]), _e(CLASS_NAMES.get(x["class"], x["class"])), "yes" if x["new_id"] else "", x["unit"], f'{x["now"]:g}', f'{x["future"]:g}',
+                       f'{x["change"]:+.0%}'] for x in c.ratings[:MAX_ROWS]], 4, len(c.ratings)).replace("<details class=\"table\">", "<details class=\"table\" open>")
+    table = _table("Busbars whose fault level changes by 5% or more", "Matched by id, or by name where the id changed.", ["Node", "kV", "Now kA", "Future kA", "Change"],
                    [[_e(f["node"]), "" if f["kV"] is None else f'{f["kV"]:g}', _n(f["now_kA"], 2), _n(f["future_kA"], 2), f'{f["change"]:+.0%}'] for f in c.fault_levels[:MAX_ROWS]],
                    1, len(c.fault_levels))
-    return f'<h3>Changes from {_e(c.against)}</h3><ul class="changes">{"".join(items)}</ul>{table}'
+    return f'<h3>Changes from {_e(c.against)}</h3><ul class="changes">{"".join(items)}</ul>{ratings}{table}'
 
 
 def _model(r: Result, i: int) -> str:

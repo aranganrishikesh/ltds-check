@@ -1,6 +1,11 @@
 # Changelog
 
 ## [Unreleased]
+### Added
+- Future models: equipment whose rating changes, in the report, `*-rating-changes.csv`, JSON and Markdown.
+
+### Fixed
+- Equipment that comes back under a new id was reported as both removed and added. It is now matched by name.
 
 ## [0.2.0] - 2026-12-24
 ### Added

@@ -31,8 +31,9 @@ class _Net:
         self.n = 0
 
     def obj(self, name: str, cls: str, into: list | None = None, oid: str = "", ns: str = "cim", **attrs) -> str:
-        self.n += 1
-        oid = oid or f"demo-{self.n:06d}"
+        if not oid:
+            self.n += 1
+            oid = f"demo-{self.n:06d}"
         self._write(self.eq if into is None else into, ns, cls, f'rdf:ID="_{oid}"', attrs, name)
         return oid
 
@@ -60,9 +61,10 @@ class _Net:
         """A limit whose values are in a shared seasonal series, which is how NGED publishes them."""
         key = (cls, seasons)
         if key not in self.series:
-            self.series[key] = self.obj("4season_" + "_".join(map(str, seasons)), f"{cls}Series", ns="gb")
+            self.series[key] = self.obj("4season_" + "_".join(map(str, seasons)), f"{cls}Series", ns="gb",
+                                        oid=f"demo-{cls}-{'-'.join(map(str, seasons))}")
             for i, (name, v) in enumerate(zip(("Spring", "Summer", "Autumn", "Winter"), seasons), 1):
-                self.obj(name, f"{cls}DataPoint", ns="gb", **{f"{cls}DataPoint__intervalNumber": i, f"{cls}DataPoint__normalValue": v,
+                self.obj(name, f"{cls}DataPoint", ns="gb", oid=f"{self.series[key]}-{i}", **{f"{cls}DataPoint__intervalNumber": i, f"{cls}DataPoint__normalValue": v,
                                                               f"{cls}DataPoint__{cls}Series": "@" + self.series[key]})
         s = self.obj("Limits", "OperationalLimitSet", OperationalLimitSet__Terminal="@" + term)
         self.obj("Normal", cls, OperationalLimit__OperationalLimitSet="@" + s, OperationalLimit__OperationalLimitType="@" + kind,
@@ -72,6 +74,7 @@ class _Net:
 def _build(future: bool) -> dict[str, bytes]:
     net = _Net(8)
     rng = net.rng
+    kind, when = ("future", "2028-04-01") if future else ("existing", "2026-10-15")
     kv = {u: net.obj(f"{u} kV", "BaseVoltage", BaseVoltage__nominalVoltage=u) for u in (132, 33, 11)}
     normal = net.obj("Normal", "OperationalLimitType", OperationalLimitType__transformerReverseFlow="false")
     ratings = {132: ((40.0, 100.0), (31.5, 78.75)), 33: ((25.0, 62.5), (17.5, 43.75)), 11: ((20.0, 50.0), (13.1, 32.75))}
@@ -111,8 +114,8 @@ def _build(future: bool) -> dict[str, bytes]:
         fault(node, name, u, *z)
         return node
 
-    def transformer(name: str, sub: str, hv: tuple, lv: tuple, mva: float, z: float) -> None:
-        t = net.obj(name, "PowerTransformer", Equipment__EquipmentContainer="@" + sub)
+    def transformer(name: str, sub: str, hv: tuple, lv: tuple, mva: float, z: float, oid: str = "") -> None:
+        t = net.obj(name, "PowerTransformer", oid=oid, Equipment__EquipmentContainer="@" + sub)
         t1, t2 = net.term(t, hv[1], 1), net.term(t, lv[1], 2)
         x = z / 100 * hv[0] ** 2 / mva
         for i, (term, u, xx) in enumerate(((t1, hv[0], x), (t2, lv[0], 0.0)), 1):
@@ -180,8 +183,11 @@ def _build(future: bool) -> dict[str, bytes]:
                 fault(pbar, pname, 33, *zp, 0.3)
                 lvl, lbar = bar(psub, 11, pname)
                 mva, z = rng.choice((15.0, 24.0, 38.0)), rng.uniform(12, 22)
+                replaced = _b == 1 and _p == 2 and mva < 38  # these get bigger units, under new ids, in the future model
+                if replaced and future:
+                    mva = 38.0
                 for i in (1, 2):
-                    transformer(f"{pname} T{i}", psub, (33, pbar), (11, lbar), mva, z)
+                    transformer(f"{pname} T{i}", psub, (33, pbar), (11, lbar), mva, z, f"demo-tx-{kind}-{net.n}" if replaced else "")
                 units = 2 if mva < 30 or future else 1.55  # the future model runs the larger units fully in parallel, so fault levels rise
                 zl = (zp[0] + z / 2500 * _BASE_MVA / mva / units, zp[1] + z / 100 * _BASE_MVA / mva / units)
                 fault(lbar, pname, 11, *zl, 1.04)
@@ -190,8 +196,6 @@ def _build(future: bool) -> dict[str, bytes]:
                     out = breaker(f"{pname} feeder {f}", 11, lvl, lbar, (*zl, 1.04), pname, 0.85)
                     end = net.obj(f"{pname} fdr {f} end", "ConnectivityNode")
                     line(f"{pname} feeder {f}", 11, out, end, rng.uniform(0.4, 5))
-
-    kind, when = ("future", "2028-04-01") if future else ("existing", "2026-10-15")
 
     def doc(profile: str, body: list[str]) -> bytes:
         head = (f'<md:FullModel rdf:about="urn:uuid:demo-{kind}-{profile}"><md:Model.scenarioTime>{when}T00:00:00Z</md:Model.scenarioTime>'

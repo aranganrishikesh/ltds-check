@@ -211,6 +211,40 @@ def test_comparison_of_full_models(tmp_path):
     assert c.fault_levels == [{"node": "N1", "kV": 11.0, "now_kA": 14.0, "future_kA": 16.1, "change": 0.15}]
 
 
+def _two_models(folder, edit):
+    """The small model today, and the same network in 2028 after `edit` has changed the text of each file."""
+    now = {k[:-4]: v for k, v in files().items() if "FUTURE" not in k}
+    later = {f"F_{k}": edit(v).replace(b"FullModelKind.existing", b"FullModelKind.future").replace(b"2026-10-15", b"2028-04-01") for k, v in now.items()}
+    write_model(folder, **now, **later)
+    return lc.run_models(lc.load(str(folder)))[1].changes
+
+
+def test_replaced_transformer_is_re_rated_not_added_and_removed(tmp_path):
+    def edit(data):
+        return data.replace(b'"_t1"', b'"_t1new"').replace(b'"#_t1"', b'"#_t1new"').replace(b"normalValue>10.0<", b"normalValue>30.0<")
+    c = _two_models(tmp_path, edit)
+    assert c.added == {} and c.removed == {} and c.renewed == {"PowerTransformer": 1}
+    assert c.ratings == [{"name": "33/11kV T1", "class": "PowerTransformer", "unit": "MVA", "now": 10.0, "future": 30.0,
+                          "change": 2.0, "new_id": True}]
+
+
+def test_breaker_re_rated_under_the_same_id(tmp_path):
+    c = _two_models(tmp_path, lambda d: d.replace(b"3Phase>13.1<", b"3Phase>25.0<"))
+    assert [(x["name"], x["unit"], x["now"], x["future"], x["new_id"]) for x in c.ratings] == [("Breaker 1", "kA", 13.1, 25.0, False)]
+    assert c.renewed == {}
+
+
+def test_items_sharing_a_name_are_not_paired(tmp_path):
+    extra = obj("Substation", "x1", "Twin") + obj("Substation", "x2", "Twin")
+    now = {k[:-4]: v for k, v in files().items() if "FUTURE" not in k}
+    now["EQ"] = now["EQ"].replace(b"</rdf:RDF>", extra.encode() + b"</rdf:RDF>")
+    later = {f"F_{k}": v.replace(b"FullModelKind.existing", b"FullModelKind.future").replace(b"2026-10-15", b"2028-04-01").replace(b'"_x', b'"_y')
+             for k, v in now.items()}
+    write_model(tmp_path, **now, **later)
+    c = lc.run_models(lc.load(str(tmp_path)))[1].changes
+    assert c.added == c.removed == {"Substation": ["Twin", "Twin"]}
+
+
 # ---- demo network
 
 def test_demo_network(demo):
@@ -223,6 +257,8 @@ def test_demo_network(demo):
     assert all("/" in d.substation or "GSP" in d.substation for d in existing.duty)
     assert all(11.9 < t.z_percent < 26.1 for t in existing.transformers)
     assert future.changes.fault_levels
+    assert future.changes.ratings and all(x["class"] == "PowerTransformer" and x["future"] == 38.0 for x in future.changes.ratings)
+    assert not future.changes.added and not future.changes.removed
 
 
 def test_demo_is_the_same_every_time():

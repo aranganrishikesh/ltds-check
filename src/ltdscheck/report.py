@@ -70,6 +70,9 @@ def to_markdown(results: list[Result]) -> str:
         if r.usability:
             out += ["", "| Published values | Usable | Of |", "| --- | ---: | ---: |"]
             out += [f"| {u.what} | {u.usable:,} | {u.total:,} |" for u in r.usability]
+        if r.changes and r.changes.ratings:
+            out += ["", f"| Rating changes from {cell(r.changes.against)} | Now | Future |", "| --- | ---: | ---: |"]
+            out += [f"| {cell(x['name'])} | {x['now']:g} {x['unit']} | {x['future']:g} {x['unit']} |" for x in r.changes.ratings[:20]]
         out.append("")
     out.append(f"ltds-check {__version__}. Findings are questions to ask the network operator, not conclusions.")
     return "\n".join(out) + "\n"
@@ -104,8 +107,8 @@ def write(results: list[Result], outdir: str, formats=("html", "json", "csv")) -
             while tag in used:
                 tag, n = f"{base}-{n}", n + 1
             used.add(tag)
-            for name, attr, conv in TABLES:
-                rows = [conv(x) for x in getattr(r, attr)]
+            tables = [(name, [conv(x) for x in getattr(r, attr)]) for name, attr, conv in TABLES]
+            for name, rows in [*tables, ("rating-changes", r.changes.ratings if r.changes else [])]:
                 if not rows:
                     continue
                 p = os.path.join(outdir, f"{tag}-{name}.csv")

@@ -75,6 +75,9 @@ def main(argv: list[str] | None = None) -> int:
         for f in r.findings:
             worst.add(f.severity)
             print(f"  [{SEV_LABEL[f.severity]:5}] {f.code:8} {f.title} ({f.count:,})")
+        if r.changes:
+            added, removed = (sum(map(len, g.values())) for g in (r.changes.added, r.changes.removed))
+            print(f"  Since {r.changes.against}: {added:,} items added, {removed:,} removed, {len(r.changes.ratings):,} re-rated")
     try:
         files = write(results, args.out, args.format)
     except OSError as exc:
