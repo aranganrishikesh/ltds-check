@@ -438,10 +438,16 @@ def check_switchgear(model: Model) -> list[Finding]:
             odd.append(k)
     if odd:
         combos = Counter(_breaker_ratings(model.get(k))[:2] for k in odd)
+        # One making rating on breakers of several breaking ratings looks like a value filled in by default
+        making = Counter(_breaker_ratings(model.get(k))[1] for k in odd)
+        value, n_same = making.most_common(1)[0]
+        shared = len({b for b, m in combos if m == value})
+        default = (f" {n_same:,} of them have the same making rating, {value:g} kA, across {shared} different breaking ratings, "
+                   "which suggests a default value." if shared >= 3 and n_same > len(odd) / 2 else "")
         out.append(Finding("SW-002", WARNING, "Breaker making rating doesn't match its breaking rating",
                            "Making capacity is normally 2.5 times the breaking capacity (IEC 62271-100; 2.6-2.7 for "
                            "60 Hz or high X/R). Most common (breaking kA, making kA) pairs: "
-                           + ", ".join(f"{b:g}/{m:g} x{n}" for (b, m), n in combos.most_common(4)) + ". Making duty for "
+                           + ", ".join(f"{b:g}/{m:g} x{n}" for (b, m), n in combos.most_common(4)) + "." + default + " Making duty for "
                            "these breakers is reported but marked as based on a suspect rating.",
                            len(odd), _ex(model, odd, n=5)))
     if model.has_profile("shortCircuit"):

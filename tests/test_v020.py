@@ -184,6 +184,10 @@ def test_low_impedance_is_expected_of_a_regulator(tmp_path):
     assert "TX-004" not in by_code(lc.run_models(lc.load(str(tmp_path / "regulator")))[0])
 
 
+def test_default_making_rating_is_pointed_out(demo):
+    assert "same making rating, 32.75 kA" in by_code(demo[0])["SW-002"].detail
+
+
 # ---- fault levels
 
 def test_fault_level_table(mini):

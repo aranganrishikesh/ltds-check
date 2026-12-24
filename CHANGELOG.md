@@ -5,6 +5,7 @@
 - Future models: equipment whose rating changes, in the report, `*-rating-changes.csv`, JSON and Markdown.
 - Several areas at once: a side-by-side comparison in the report, `areas-side-by-side.csv`, JSON and Markdown.
 - Fault results that don't match their source impedance (FL-001) say which substations they cluster at.
+- SW-002 points out when one making rating is used across several breaking ratings, which suggests a default value.
 - Line ratings by season, with length, impedance and where each end connects.
 
 ### Changed
