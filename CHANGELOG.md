@@ -1,6 +1,8 @@
 # Changelog
 
 ## [Unreleased]
+
+## [0.3.0] - 2026-12-24
 ### Added
 - Future models: equipment whose rating changes, in the report, `*-rating-changes.csv`, JSON and Markdown.
 - Several areas at once: a side-by-side comparison in the report, `areas-side-by-side.csv`, JSON and Markdown.

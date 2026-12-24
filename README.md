@@ -97,7 +97,7 @@ or a data request first.
 | SP Energy Networks | Central and Southern Scotland, Merseyside and North Wales | SPEN's LTDS page |
 | Electricity North West | North West England | ENWL's LTDS page |
 
-ltds-check has been run on NGED's West Midlands and East Midlands models (November 2026). It also reads the class names
+ltds-check has been run on all four NGED areas (November 2026). It also reads the class names
 in Ofgem's 2024 profile where they differ from NGED's files, but hasn't yet been run on other
 operators' publications. Reports are very welcome: open an issue with what worked and what didn't.
 
