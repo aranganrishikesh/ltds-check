@@ -86,6 +86,17 @@ def test_seasonal_limit_series(tmp_path):
     assert (t.limit_mva, t.limit_max_mva) == (9.0, 15.0)
     assert t.z_percent == pytest.approx(9.01, abs=0.01)
     assert "LINE-005" not in by_code(r)
+    ln = r.lines[0]
+    # The points here are named 1 to 4, not by season, so only the lowest is known
+    assert (ln.lowest_a, ln.summer_a, ln.kv, ln.length_km) == (350, None, 11.0, 1.0)
+    assert ln.lowest_mva == pytest.approx(6.668, abs=0.001)
+
+
+def test_line_table(demo):
+    rated = [x for x in demo[0].lines if x.lowest_a]
+    assert len(demo[0].lines) == demo[0].summary["line_sections"] and rated
+    assert all(x.lowest_a == x.summer_a < x.spring_a == x.autumn_a < x.winter_a for x in rated)
+    assert any(x.from_end.endswith("kV") and x.to_end.endswith("kV") and x.from_end != x.to_end for x in rated)
 
 
 def test_no_percent_impedance_on_the_study_base(tmp_path):
@@ -269,7 +280,7 @@ def test_demo_is_the_same_every_time():
 
 def test_all_formats(demo, tmp_path):
     names = {pathlib.Path(p).name for p in write(demo, str(tmp_path), ("html", "json", "csv", "md"))}
-    for table in ("switchgear-duty", "demand-headroom", "transformers", "fault-levels"):
+    for table in ("switchgear-duty", "demand-headroom", "transformers", "lines", "fault-levels"):
         assert f"demo-existing-2026-10-15-{table}.csv" in names
     page = (tmp_path / "ltds-check.html").read_text(encoding="utf-8")
     assert "invented network" in page and page.count("<svg") == 8

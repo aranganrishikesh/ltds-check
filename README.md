@@ -46,7 +46,8 @@ ltds-check *.zip -o report --existing-only      # several areas, skip future-yea
 Requires Python 3.10 or newer and nothing else. Output goes to `ltds-check-report/`:
 
 - `ltds-check.html`: one self-contained page with charts, findings, and tables you can sort and filter
-- `*.csv`: switchgear duty, demand headroom, transformers and fault levels, one file each per model
+- `*.csv`: switchgear duty, demand headroom, transformers, line ratings, fault levels and rating
+  changes, one file each per model
 - `ltds-check.json`: everything, for your own analysis
 - `ltds-check.md`: a short summary to paste into an issue or CI job (add `--format html,json,csv,md`)
 

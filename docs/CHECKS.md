@@ -59,6 +59,13 @@ or a series with one value per season; where there are several, the lowest is us
 Percentage impedance = 100 · S · Σ(Z / U²), adding both windings, each with its own rated voltage. It
 is worked out for two-winding transformers only.
 
+## Line ratings
+
+The current rating for each season, from the line's operational limits. Seasons are recognised by the names
+the operator gives them (spring, summer, autumn, winter); a single value is used for all four. Limits
+published in MVA are converted to amps at nominal voltage. Where a line has limits at both ends, the lower is used. Each end is named by its substation, or by its node
+where it meets another line at a tee or pole.
+
 ## Demand headroom
 
 Headroom = firm capacity − maximum load, for each season (or for the year, where one value is published).

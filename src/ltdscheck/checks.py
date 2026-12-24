@@ -93,6 +93,26 @@ class TransformerRow:
 
 
 @dataclass
+class LineRow:
+    line: str
+    from_end: str                 # substation at each end, or the node's own name at a tee or pole
+    to_end: str
+    kv: float | None
+    length_km: float | None
+    r_ohm: float | None
+    x_ohm: float | None
+    spring_a: float | None
+    summer_a: float | None
+    autumn_a: float | None
+    winter_a: float | None
+    lowest_a: float | None        # lowest limit of any season, also when the seasons aren't named
+
+    @property
+    def lowest_mva(self) -> float | None:
+        return math.sqrt(3) * self.kv * self.lowest_a / 1000 if self.kv and self.lowest_a else None
+
+
+@dataclass
 class FaultRow:
     node: str
     substation: str
@@ -155,15 +175,21 @@ def _limits_by_equipment(model: Model) -> dict[tuple[str, str], list[tuple[float
     A limit either holds its own value or points to a series with one value per season. NGED shares
     each series between every item with the same ratings.
     """
-    out: dict[tuple[str, str], list[tuple[float, str]]] = defaultdict(list)
+    return {k: [(v, unit) for v, unit, _season in rows] for k, rows in _seasonal_limits(model).items()}
+
+
+def _seasonal_limits(model: Model) -> dict[tuple[str, str], list[tuple[float, str, str]]]:
+    """As _limits_by_equipment, with the season's name: 'spring', 'summer', ..., or '' for a single value."""
+    out: dict[tuple[str, str], list[tuple[float, str, str]]] = defaultdict(list)
     for cls, unit in (("ApparentPowerLimit", "MVA"), ("CurrentLimit", "A")):
-        seasons: dict[str, list[float]] = defaultdict(list)
+        seasons: dict[str, list[tuple[float, str]]] = defaultdict(list)
         for _k, a in model.of(f"{cls}DataPoint"):
             seasons[a.get(f"{cls}DataPoint.{cls}Series", "")].append(
-                _float(a.get(f"{cls}DataPoint.normalValue")) or _float(a.get(f"{cls}DataPoint.value")) or 0)
+                (_float(a.get(f"{cls}DataPoint.normalValue")) or _float(a.get(f"{cls}DataPoint.value")) or 0,
+                 a.get("IdentifiedObject.name", "").strip().lower()))
         for _k, a in model.of(cls):
             own = _float(a.get(f"{cls}.normalValue")) or _float(a.get(f"{cls}.value"))
-            values = [v for v in ([own] if own else seasons.get(a.get(f"{cls}.{cls}Series", ""), [])) if v > 0]
+            values = [(v, s) for v, s in ([(own, "")] if own else seasons.get(a.get(f"{cls}.{cls}Series", ""), [])) if v > 0]
             kind = model.get(a.get("OperationalLimit.OperationalLimitType"))
             if not values or kind.get("OperationalLimitType.transformerReverseFlow") == "true":
                 continue
@@ -171,7 +197,7 @@ def _limits_by_equipment(model: Model) -> dict[tuple[str, str], list[tuple[float
             term = ls.get("OperationalLimitSet.Terminal", "")
             eq = model.get(term).get("Terminal.ConductingEquipment") or ls.get("OperationalLimitSet.Equipment")
             if eq:
-                out[(eq, term)].extend((v, unit) for v in values)
+                out[(eq, term)].extend((v, unit, s) for v, s in values)
     return out
 
 
@@ -265,6 +291,30 @@ def check_lines(model: Model) -> list[Finding]:
         out.append(Finding("LINE-004", WARNING, "Line sections with no zero-sequence impedance",
                            "Earth-fault levels can't be calculated without r0 and x0.", len(no_zero), _ex(model, no_zero)))
     return out
+
+
+def line_table(model: Model, topo: Topology) -> list[LineRow]:
+    amps: dict[str, list[tuple[float, str]]] = defaultdict(list)
+    for (eq, _term), values in _seasonal_limits(model).items():
+        u = topo.node_voltage.get(next(iter(topo.nodes_of(eq)), ""))
+        for v, unit, season in values:
+            if unit == "A":
+                amps[eq].append((v, season))
+            elif u:
+                amps[eq].append((1000 * v / (math.sqrt(3) * u), season))
+    rows = []
+    for k, a in model.of("ACLineSegment"):
+        nodes = topo.nodes_of(k)
+        ends = [model.name(topo.node_substation.get(n, n)) for n in nodes] + ["", ""]
+
+        def lowest(season: str = "", limits=tuple(amps.get(k, ()))) -> float | None:
+            return min((v for v, s in limits if not season or s in (season, "")), default=None)
+
+        rows.append(LineRow(model.name(k), ends[0], ends[1], topo.node_voltage.get(nodes[0]) if nodes else None,
+                            _float(a.get("Conductor.length")), _float(a.get("ACLineSegment.r")), _float(a.get("ACLineSegment.x")),
+                            lowest("spring"), lowest("summer"), lowest("autumn"), lowest("winter"), lowest()))
+    rows.sort(key=lambda r: (-(r.kv or 0), r.line))
+    return rows
 
 
 # ---------------------------------------------------------------- transformers
@@ -660,6 +710,7 @@ class Result:
     transformers: list[TransformerRow] = field(default_factory=list)
     faults: list[FaultRow] = field(default_factory=list)
     usability: list[UsabilityRow] = field(default_factory=list)
+    lines: list[LineRow] = field(default_factory=list)
     changes: "object | None" = None   # compare.Changes against the existing model, for future models
 
 
@@ -672,7 +723,8 @@ def check_model(model: Model, topo: Topology | None = None, forecast: Model | No
                 + check_transformers(model, topo, transformers) + check_switchgear(model)
                 + check_fault_results(model, topo, faults) + check_duty(duty) + check_capacity(headroom))
     findings.sort(key=lambda f: (_ORDER[f.severity], f.code))
-    return Result(summary(model), findings, duty, headroom, transformers, faults, usability(model, transformers))
+    return Result(summary(model), findings, duty, headroom, transformers, faults, usability(model, transformers),
+                  line_table(model, topo))
 
 
 def run_all(model: Model, topo: Topology | None = None):
@@ -699,5 +751,6 @@ def run_models(models: list[Model]) -> list[Result]:
     return results
 
 
-__all__ = ["Finding", "DutyRow", "HeadroomRow", "TransformerRow", "FaultRow", "UsabilityRow", "Result", "check_model",
-           "run_all", "run_models", "switchgear_duty", "demand_headroom", "transformer_table", "fault_table", "base_voltages"]
+__all__ = ["Finding", "DutyRow", "HeadroomRow", "TransformerRow", "LineRow", "FaultRow", "UsabilityRow", "Result", "check_model",
+           "run_all", "run_models", "switchgear_duty", "demand_headroom", "transformer_table",
+           "line_table", "fault_table", "base_voltages"]

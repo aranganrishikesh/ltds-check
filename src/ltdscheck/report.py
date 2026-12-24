@@ -42,14 +42,21 @@ def _fault_dict(r):
             "x_over_r": _round(r.x_over_r, 2)}
 
 
+def _line_dict(r):
+    return {"line": r.line, "from": r.from_end, "to": r.to_end, "kV": r.kv, "length_km": r.length_km,
+            "r_ohm": r.r_ohm, "x_ohm": r.x_ohm, "spring_A": _round(r.spring_a, 1), "summer_A": _round(r.summer_a, 1),
+            "autumn_A": _round(r.autumn_a, 1), "winter_A": _round(r.winter_a, 1), "lowest_A": _round(r.lowest_a, 1),
+            "lowest_MVA": _round(r.lowest_mva, 1)}
+
+
 TABLES = (("switchgear-duty", "duty", _duty_dict), ("demand-headroom", "headroom", _head_dict),
-          ("transformers", "transformers", _tx_dict), ("fault-levels", "faults", _fault_dict))
+          ("transformers", "transformers", _tx_dict), ("lines", "lines", _line_dict), ("fault-levels", "faults", _fault_dict))
 
 
 def to_json(results: list[Result]) -> dict:
     return {"tool": "ltds-check", "version": __version__,
             "models": [{"summary": r.summary, "findings": [dataclasses.asdict(f) for f in r.findings],
-                        **{attr if attr in ("transformers",) else name.replace("-", "_"): [conv(x) for x in getattr(r, attr)]
+                        **{name.replace("-", "_"): [conv(x) for x in getattr(r, attr)]
                            for name, attr, conv in TABLES},
                         "usability": [dataclasses.asdict(u) for u in r.usability],
                         "changes": dataclasses.asdict(r.changes) if r.changes else None}
