@@ -2,6 +2,37 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-24
+### Added
+- New HTML report: headline figures, charts of switchgear duty, demand headroom and fault levels, a
+  measure of how much of the data can be used, filterable tables, dark mode and print styles.
+- Transformer ratings from operational limits, including NGED's seasonal series, and percentage impedance on that rating (TX-003 to TX-005).
+- Fault-level table in kA and MVA, with checks for implausible values (FL-003) and for closed switches
+  whose two sides disagree (FL-004).
+- Demand headroom in the next forecast year (CAP-002).
+- Comparison of future models with the existing network: equipment added and removed, fault levels that move.
+- Checks for broken references (REF-001), mixed voltages at a node (TOPO-003) and lines with no thermal
+  rating (LINE-005).
+- Support for class names in Ofgem's 2024 profile that differ from NGED's files, and for annual demand figures.
+- `ltds-check --demo`: a report on an invented network, with no data to download.
+- A browser version (`web/`) that keeps files on your computer.
+- `run_models()`, which returns `Result` objects; transformer and fault-level CSV files; a Markdown summary.
+
+### Changed
+- No dependencies: `lxml` is no longer needed.
+- Breakers held in a line are matched to their substation by following connections through switches.
+- CSV files start with a byte-order mark, so Excel reads names correctly.
+- Files that declare XML entities are refused rather than read with the entities left out.
+
+### Fixed
+- Sorting any table after the first in the HTML report sorted by the wrong column, or not at all.
+- Unreadable files gave a Python traceback instead of saying which file and why.
+- `ltds-check *.zip` now works in the Windows command prompt.
+- Names starting with `=`, `+`, `-` or `@` can no longer run as formulas when a CSV is opened in Excel.
+- The weekly real-data job failed when NGED's portal refused the download (HTTP 403). It now accepts an API
+  token and reports a refusal as a warning.
+- The pandapower check used the plain CGMES 3.0 import instead of pandapower's LTDS mode.
+
 ## [0.1.0] - 2026-12-06
 ### Added
 - Loader for GB LTDS CIM publications: zips (nested), folders or XML files, grouped into one model per
