@@ -10,18 +10,20 @@ import io
 import os
 import zipfile
 from dataclasses import dataclass, field
-from typing import Iterator
+from typing import IO, Iterator
+from xml.parsers import expat
 
-from lxml import etree
-
-RDF = "{http://www.w3.org/1999/02/22-rdf-syntax-ns#}"
+_RDF = "http://www.w3.org/1999/02/22-rdf-syntax-ns# "  # expat joins namespace and name with a space
+_ID, _ABOUT, _RESOURCE = _RDF + "ID", _RDF + "about", _RDF + "resource"
 
 # Guards for untrusted archives
 MAX_MEMBER_BYTES = 2_000_000_000
 MAX_TOTAL_BYTES = 6_000_000_000
 MAX_NESTING = 3
 
-_PARSER = etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=True, remove_comments=True)
+
+class LoadError(ValueError):
+    """A file could not be read as LTDS CIM. The message names the file and says why."""
 
 
 @dataclass
@@ -44,6 +46,7 @@ class Model:
     headers: list[Header] = field(default_factory=list)
     classes: dict[str, str] = field(default_factory=dict)        # id -> class name
     attrs: dict[str, dict[str, str]] = field(default_factory=dict)  # id -> {attribute: value}
+    _by_class: dict[str, list[str]] = field(default_factory=dict, repr=False, compare=False)
 
     @property
     def licence_area(self) -> str:
@@ -64,13 +67,19 @@ class Model:
     def has_profile(self, kind: str) -> bool:
         return kind in self.profiles
 
+    def ids(self, cls: str) -> list[str]:
+        """Ids of every object of a class. Indexed once, because every check asks for this."""
+        if not self._by_class and self.classes:
+            for oid, c in self.classes.items():
+                self._by_class.setdefault(c, []).append(oid)
+        return self._by_class.get(cls, [])
+
     def of(self, cls: str) -> Iterator[tuple[str, dict[str, str]]]:
-        for oid, c in self.classes.items():
-            if c == cls:
-                yield oid, self.attrs.get(oid, {})
+        for oid in self.ids(cls):
+            yield oid, self.attrs.get(oid, {})
 
     def count(self, cls: str) -> int:
-        return sum(1 for c in self.classes.values() if c == cls)
+        return len(self.ids(cls))
 
     def name(self, oid: str | None) -> str:
         if not oid:
@@ -98,70 +107,139 @@ def _enum(value: str) -> str:
     return value.split("#")[-1].split(".")[-1] if value else ""
 
 
-def _iter_xml(path: str) -> Iterator[tuple[str, bytes]]:
-    """Yield (name, bytes) for every .xml file under a folder, zip or file path."""
+def _iter_xml(path: str) -> Iterator[tuple[str, IO[bytes]]]:
+    """Yield (name, open binary file) for every .xml file under a folder, zip or file path."""
     if os.path.isdir(path):
-        for root, _dirs, files in os.walk(path):
+        for root, dirs, files in os.walk(path):
+            dirs.sort()
             for f in sorted(files):
-                full = os.path.join(root, f)
                 if f.lower().endswith((".xml", ".zip")):
-                    yield from _iter_xml(full)
+                    yield from _iter_xml(os.path.join(root, f))
         return
-    if path.lower().endswith(".zip"):
+    if not os.path.exists(path):
+        raise LoadError(f"{path}: no such file or folder")
+    low = path.lower()
+    if low.endswith(".zip"):
         with open(path, "rb") as fh:
-            yield from _iter_zip(fh.read(), os.path.basename(path), 0, [0])
-        return
-    if path.lower().endswith(".xml"):
+            yield from _iter_zip(fh, os.path.basename(path), 0, [0])
+    elif low.endswith(".xml"):
         with open(path, "rb") as fh:
-            yield os.path.basename(path), fh.read()
+            yield os.path.basename(path), fh
+    else:
+        raise LoadError(f"{path}: expected a .zip, an .xml file or a folder")
 
 
-def _iter_zip(data: bytes, label: str, depth: int, total: list[int]) -> Iterator[tuple[str, bytes]]:
+def _iter_zip(fh: IO[bytes], label: str, depth: int, total: list[int]) -> Iterator[tuple[str, IO[bytes]]]:
     if depth > MAX_NESTING:
-        raise ValueError(f"{label}: zip files nested more than {MAX_NESTING} deep")
-    with zipfile.ZipFile(io.BytesIO(data)) as zf:
-        for info in zf.infolist():
-            if info.is_dir():
-                continue
-            if info.file_size > MAX_MEMBER_BYTES:
-                raise ValueError(f"{label}/{info.filename}: member larger than {MAX_MEMBER_BYTES} bytes")
-            total[0] += info.file_size
-            if total[0] > MAX_TOTAL_BYTES:
-                raise ValueError(f"{label}: archive expands to more than {MAX_TOTAL_BYTES} bytes")
-            name = f"{label}/{info.filename}"
-            low = info.filename.lower()
-            if low.endswith(".zip"):
-                yield from _iter_zip(zf.read(info), name, depth + 1, total)
-            elif low.endswith(".xml"):
-                yield name, zf.read(info)
+        raise LoadError(f"{label}: zip files nested more than {MAX_NESTING} deep")
+    try:
+        with zipfile.ZipFile(fh) as zf:
+            for info in zf.infolist():
+                low = info.filename.lower()
+                if info.is_dir() or low.startswith("__macosx/") or not low.endswith((".zip", ".xml")):
+                    continue
+                name = f"{label}/{info.filename}"
+                if info.file_size > MAX_MEMBER_BYTES:
+                    raise LoadError(f"{name}: larger than {MAX_MEMBER_BYTES} bytes")
+                total[0] += info.file_size
+                if total[0] > MAX_TOTAL_BYTES:
+                    raise LoadError(f"{label}: archive expands to more than {MAX_TOTAL_BYTES} bytes")
+                if low.endswith(".zip"):
+                    yield from _iter_zip(io.BytesIO(zf.read(info)), name, depth + 1, total)
+                else:
+                    with zf.open(info) as member:
+                        yield name, member
+    except (zipfile.BadZipFile, NotImplementedError, RuntimeError) as exc:  # damaged, odd compression, encrypted
+        raise LoadError(f"{label}: can't read this zip file ({exc})") from exc
 
 
-def _read_header(root, source: str) -> Header:
-    h = Header(source=source)
-    for el in root:
-        if etree.QName(el).localname != "FullModel":
-            continue
-        for c in el:
-            k = etree.QName(c).localname
-            v = c.get(RDF + "resource") or (c.text or "").strip()
-            if k == "Model.profileKind":
-                h.profile_kind = _enum(v)
-            elif k == "FullModel.kind":
-                h.model_kind = _enum(v)
-            elif k == "Model.licenceArea":
-                h.licence_area = _enum(v)
-            elif k == "Model.scenarioTime":
-                h.scenario_time = v
-            elif k == "Model.created":
-                h.created = v
-            elif k == "Model.description":
-                h.description = v
-            elif k == "Model.profile" and not h.profile_uri:
-                h.profile_uri = v
-        break
+class _Reader:
+    """Streams one RDF/XML file into (class, id, defined here?, attributes) records.
+
+    Built on expat from the standard library: no dependency, constant memory per object, and
+    entity declarations are refused, so there is nothing to expand or fetch.
+    """
+
+    def __init__(self, source: str) -> None:
+        self.source = source
+        self.objects: list[tuple[str, str, bool, dict[str, str]]] = []
+        self.header: dict[str, str] | None = None
+        self.is_rdf = True
+        self._depth = 0
+        self._attrs: dict[str, str] = {}
+        self._key = ""
+        self._resource: str | None = None
+        self._text: list[str] = []
+        self._local: dict[str, str] = {}  # qualified name -> local name, so repeated names share one string
+
+    def parse(self, fh: IO[bytes]) -> "_Reader":
+        p = expat.ParserCreate(namespace_separator=" ")
+        p.buffer_text = True
+        p.StartElementHandler = self._start
+        p.EndElementHandler = self._end
+        p.CharacterDataHandler = self._chars
+        p.EntityDeclHandler = self._entity
+        try:
+            p.ParseFile(fh)
+        except expat.ExpatError as exc:
+            raise LoadError(f"{self.source}: not valid XML ({exc})") from exc
+        except (zipfile.BadZipFile, EOFError) as exc:
+            raise LoadError(f"{self.source}: damaged file ({exc})") from exc
+        return self
+
+    def _entity(self, *_args) -> None:
+        raise LoadError(f"{self.source}: declares XML entities, which CIM files never need; refused")
+
+    def _name(self, qualified: str) -> str:
+        local = self._local.get(qualified)
+        if local is None:
+            local = self._local[qualified] = qualified.rsplit(" ", 1)[-1]
+        return local
+
+    def _start(self, name: str, attributes: dict[str, str]) -> None:
+        self._depth += 1
+        if self._depth == 1:
+            self.is_rdf = self._name(name) == "RDF"
+        elif self._depth == 2 and self.is_rdf:
+            self._attrs = {}
+            cls = self._name(name)
+            if cls == "FullModel":
+                if self.header is None:
+                    self.header = self._attrs
+                return
+            rid = attributes.get(_ID)
+            oid = _strip_id(rid or attributes.get(_ABOUT) or "")
+            if oid:
+                self.objects.append((cls, oid, rid is not None, self._attrs))
+        elif self._depth == 3:
+            self._key = self._name(name)
+            self._resource = attributes.get(_RESOURCE)
+            self._text = []
+
+    def _chars(self, data: str) -> None:
+        if self._depth == 3:
+            self._text.append(data)
+
+    def _end(self, _name: str) -> None:
+        if self._depth == 3 and self.is_rdf:
+            res = self._resource
+            # References to other objects become ids; enumeration values stay as full URIs.
+            value = "".join(self._text).strip() if res is None else res if res.startswith("http") else _strip_id(res)
+            # Model.profile can repeat: keep the first
+            if not (self._attrs is self.header and self._key in self._attrs):
+                self._attrs[self._key] = value
+        self._depth -= 1
+
+
+def _read_header(raw: dict[str, str], source: str) -> Header:
+    h = Header(source=source, profile_kind=_enum(raw.get("Model.profileKind", "")),
+               model_kind=_enum(raw.get("FullModel.kind", "")), licence_area=_enum(raw.get("Model.licenceArea", "")),
+               scenario_time=raw.get("Model.scenarioTime", ""), created=raw.get("Model.created", ""),
+               description=raw.get("Model.description", ""), profile_uri=raw.get("Model.profile", ""))
     if not h.profile_kind and h.profile_uri:
         # Plain CGMES files have no gb:Model.profileKind; infer it from the profile URI.
-        h.profile_kind = h.profile_uri.rstrip("/").split("/")[-2] if "/" in h.profile_uri else h.profile_uri
+        parts = h.profile_uri.rstrip("/").split("/")
+        h.profile_kind = parts[-2] if len(parts) > 1 else h.profile_uri
     return h
 
 
@@ -169,36 +247,22 @@ def load(*paths: str) -> list[Model]:
     """Load every CIM XML file found under the given paths and return the models found."""
     models: dict[tuple[str, str, str], Model] = {}
     for path in paths:
-        for name, data in _iter_xml(path):
-            root = etree.parse(io.BytesIO(data), _PARSER).getroot()
-            if etree.QName(root).localname != "RDF":
+        for name, fh in _iter_xml(os.fspath(path)):
+            reader = _Reader(name).parse(fh)
+            if not reader.is_rdf:
                 continue
-            header = _read_header(root, name)
+            header = _read_header(reader.header or {}, name)
             key = (header.licence_area, header.model_kind, header.scenario_time)
             model = models.setdefault(key, Model(key=key))
             model.headers.append(header)
-            _merge(model, root)
-    return sorted(models.values(), key=lambda m: (m.kind != "existing", m.key))
-
-
-def _merge(model: Model, root) -> None:
-    for el in root:
-        cls = etree.QName(el).localname
-        if cls == "FullModel":
-            continue
-        rid = el.get(RDF + "ID")
-        about = el.get(RDF + "about")
-        oid = _strip_id(rid or about or "")
-        if not oid:
-            continue
-        if rid:
-            model.classes[oid] = cls
-        else:
-            model.classes.setdefault(oid, cls)
-        attrs = model.attrs.setdefault(oid, {})
-        for c in el:
-            k = etree.QName(c).localname
-            res = c.get(RDF + "resource")
-            attrs[k] = _strip_id(res) if res is not None and "#" in res and not res.startswith("http") else (
-                res if res is not None else (c.text or "").strip()
-            )
+            for cls, oid, defined, attrs in reader.objects:
+                if defined:
+                    model.classes[oid] = cls
+                else:
+                    model.classes.setdefault(oid, cls)
+                known = model.attrs.get(oid)
+                if known is None:
+                    model.attrs[oid] = attrs
+                else:
+                    known.update(attrs)
+    return sorted(models.values(), key=lambda m: (m.licence_area, m.kind != "existing", m.scenario_time))

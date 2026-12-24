@@ -70,9 +70,9 @@ def test_demand_headroom(mini_dir):
 def test_cli_writes_reports(mini_dir, tmp_path, capsys):
     out = tmp_path / "report"
     assert main([str(mini_dir), "-o", str(out)]) == 0
-    data = json.loads((out / "ltds-check.json").read_text())
+    data = json.loads((out / "ltds-check.json").read_text(encoding="utf-8"))
     assert data["models"][0]["summary"]["breakers"] == 2
-    page = (out / "ltds-check.html").read_text()
+    page = (out / "ltds-check.html").read_text(encoding="utf-8")
     assert "Alpha 33/11kV" in page and "Demand headroom" in page
     names = {p.name for p in out.iterdir()}
     assert any(n.endswith("switchgear-duty.csv") for n in names) and any(n.endswith("demand-headroom.csv") for n in names)
@@ -94,13 +94,13 @@ def test_refuses_deeply_nested_zips(tmp_path, monkeypatch):
         lc.load(str(p))
 
 
-def test_ignores_external_entities(tmp_path):
+def test_refuses_xml_entities(tmp_path):
     evil = (b'<?xml version="1.0"?><!DOCTYPE r [<!ENTITY x SYSTEM "file:///etc/passwd">]>'
             b'<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:cim="http://iec.ch/TC57/CIM100#">'
             b'<cim:Substation rdf:ID="_s"><cim:IdentifiedObject.name>&x;</cim:IdentifiedObject.name></cim:Substation></rdf:RDF>')
     (tmp_path / "e.xml").write_bytes(evil)
-    m = lc.load(str(tmp_path))[0]
-    assert "root:" not in m.name("s")
+    with pytest.raises(lc.LoadError, match="entities"):
+        lc.load(str(tmp_path))
 
 
 def test_report_escapes_names(mini_dir, tmp_path):
@@ -109,4 +109,4 @@ def test_report_escapes_names(mini_dir, tmp_path):
     p.write_bytes(p.read_bytes().replace(b"Alpha 33/11kV", b"&lt;img src=x onerror=alert(1)&gt;"))
     out = tmp_path / "r"
     main([str(mini_dir), "-o", str(out), "--format", "html"])
-    assert "<img src=x" not in (out / "ltds-check.html").read_text()
+    assert "<img src=x" not in (out / "ltds-check.html").read_text(encoding="utf-8")
