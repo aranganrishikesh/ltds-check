@@ -1,0 +1,148 @@
+"""Transformers, fault levels, forecasts, comparison, demo network, exports and error handling."""
+
+import pytest
+from conftest import about, doc, files, obj, term
+
+import ltdscheck as lc
+
+
+def write_model(folder, **profiles):
+    for name, body in profiles.items():
+        (folder / f"{name}.xml").write_bytes(body)
+    return folder
+
+
+def by_code(result):
+    return {f.code: f for f in result.findings}
+
+
+@pytest.fixture
+def mini(mini_dir):
+    return lc.run_models(lc.load(str(mini_dir)))[0]
+
+
+# ---- transformers
+
+def test_transformer_uses_operational_limit_not_rated_s(mini):
+    t = mini.transformers[0]
+    assert (t.hv_kv, t.lv_kv, t.rated_s_mva, t.limit_mva) == (33.0, 11.0, 100.0, 10.0)
+    # 10.89 ohm at 33 kV on 10 MVA: 100 * |0.5 + j10.89| * 10 / 33^2
+    assert t.z_percent == pytest.approx(10.01, abs=0.01)
+    assert by_code(mini)["TX-003"].count == 1
+
+
+def _with_limit(folder, value, reverse="false", cls="ApparentPowerLimit"):
+    f = files()
+    extra = (obj("OperationalLimitType", "olt2", "Other", OperationalLimitType__transformerReverseFlow=reverse)
+             + obj("OperationalLimitSet", "ols2", "More", OperationalLimitSet__Terminal="#t_t1a")
+             + obj(cls, "apl2", "More", OperationalLimit__OperationalLimitSet="#ols2", OperationalLimit__OperationalLimitType="#olt2",
+                   **{f"{cls}__normalValue": value}))
+    f["EQ.xml"] = f["EQ.xml"].replace(b"</rdf:RDF>", extra.encode() + b"</rdf:RDF>")
+    write_model(folder, **{k[:-4]: v for k, v in f.items()})
+    return lc.run_models(lc.load(str(folder)))[0].transformers[0]
+
+
+def test_lowest_forward_limit_wins_and_reverse_is_ignored(tmp_path):
+    a, b, c = (tmp_path / x for x in "abc")
+    for d in (a, b, c):
+        d.mkdir()
+    t = _with_limit(a, 8.0)
+    assert (t.limit_mva, t.limit_max_mva) == (8.0, 10.0)
+    assert _with_limit(b, 5.0, reverse="true").limit_mva == 10.0
+    assert _with_limit(c, 100.0, cls="CurrentLimit").limit_mva == pytest.approx(5.716, abs=0.001)  # sqrt3 * 33 kV * 100 A
+
+
+def test_winding_connected_at_wrong_voltage(tmp_path):
+    f = files()
+    f["EQ.xml"] = f["EQ.xml"].replace(b"ratedU>33.0<", b"ratedU>132.0<")
+    write_model(tmp_path, **{k[:-4]: v for k, v in f.items()})
+    r = lc.run_models(lc.load(str(tmp_path)))[0]
+    assert by_code(r)["TX-005"].examples == [{"name": "T1 HV", "ratedU_kV": 132.0, "node_kV": 33.0}]
+
+
+# ---- topology and references
+
+def test_breaker_in_a_line_container_gets_its_substation(tmp_path):
+    f = files()
+    extra = obj("Line", "ln", "Alpha - Beta") + obj("ConnectivityNode", "n9", "N9")
+    text = f["EQ.xml"].decode().replace("</rdf:RDF>", extra + "</rdf:RDF>")
+    head, tail = text.split('<cim:Breaker rdf:ID="_br1">', 1)
+    text = head + '<cim:Breaker rdf:ID="_br1">' + tail.replace('rdf:resource="#_vl1"', 'rdf:resource="#_ln"', 1)
+    f["EQ.xml"] = text.encode()
+    write_model(tmp_path, **{k[:-4]: v for k, v in f.items()})
+    r = lc.run_models(lc.load(str(tmp_path)))[0]
+    assert {d.substation for d in r.duty if d.breaker == "Breaker 1"} == {"Alpha 33/11kV"}
+
+
+def test_missing_reference_and_voltage_conflict(tmp_path):
+    body = "".join([
+        obj("BaseVoltage", "b11", "11", BaseVoltage__nominalVoltage=11), obj("BaseVoltage", "b33", "33", BaseVoltage__nominalVoltage=33),
+        obj("ConnectivityNode", "a", "A"), obj("ConnectivityNode", "b", "B"),
+        obj("ACLineSegment", "x", "Line X", ConductingEquipment__BaseVoltage="#b11", ACLineSegment__r=0.1, ACLineSegment__x=0.1),
+        obj("ACLineSegment", "y", "Line Y", ConductingEquipment__BaseVoltage="#b33", ACLineSegment__r=0.1, ACLineSegment__x=0.1),
+        term("x1", "x", "a", 1), term("x2", "x", "b", 2), term("y1", "y", "b", 1), term("y2", "y", "gone", 2)])
+    write_model(tmp_path, EQ=doc("m", "equipment", body))
+    f = by_code(lc.run_models(lc.load(str(tmp_path)))[0])
+    assert f["REF-001"].count == 1 and "ConnectivityNode" in f["REF-001"].detail
+    assert [e["name"] for e in f["TOPO-003"].examples] == ["B"]
+    assert f["LINE-005"].count == 2
+
+
+# ---- fault levels
+
+def test_fault_level_table(mini):
+    f = mini.faults[0]
+    assert f.busbar and f.kv == 11.0 and f.substation == "Alpha 33/11kV"
+    assert f.three_phase_mva == pytest.approx(266.7, abs=0.1)   # sqrt3 * 11 * 14
+    assert f.x_over_r == pytest.approx(9.2)
+    assert "FL-003" not in by_code(mini)
+
+
+def test_implausibly_high_fault_level(tmp_path):
+    f = files()
+    f["SCR.xml"] = f["SCR.xml"].replace(b">14.0<", b">49.9<")
+    write_model(tmp_path, **{k[:-4]: v for k, v in f.items()})
+    assert by_code(lc.run_models(lc.load(str(tmp_path)))[0])["FL-003"].examples[0]["fault_kA"] == 49.9
+
+
+def test_ofgem_profile_names_are_understood(tmp_path):
+    """The 2024 Ofgem profile names some classes differently from NGED's files."""
+    f = files()
+    f["SC.xml"] = doc("sc", "shortCircuit", about("Breaker", "br1", ProtectedSwitch__breakingCapacity=13.1, ProtectedSwitch__makingCapacity=32.75))
+    f["SCR.xml"] = f["SCR.xml"].replace(b"gb:ShortCircuitResultNode rdf", b"gb:StateShortCircuitResult rdf").replace(
+        b"</gb:ShortCircuitResultNode>", b"</gb:StateShortCircuitResult>").replace(
+        b'<gb:ShortCircuitResultNode.ConnectivityNode rdf:resource="#_n1"/>', b'<gb:StateShortCircuitResult.Terminal rdf:resource="#_t_bb1"/>')
+    for name in ("EQ.xml", "SYSCAP.xml"):
+        f[name] = f[name].replace(b"MaxNonCoincidentLoad", b"MaximumLoading").replace(b"DemandGroup", b"BusbarGroup")
+    write_model(tmp_path, **{k[:-4]: v for k, v in f.items() if "FUTURE" not in k})
+    r = lc.run_models(lc.load(str(tmp_path)))[0]
+    assert r.duty[0].utilisation == pytest.approx(36.0 / 32.75)
+    assert min(h.headroom_mva for h in r.headroom) == pytest.approx(-1.0)
+
+
+# ---- forecast and comparison
+
+def test_forecast_headroom(mini):
+    summer = next(h for h in mini.headroom if h.season == "summer")
+    assert summer.headroom_mva == pytest.approx(2.0)
+    assert summer.forecast_headroom_mva == pytest.approx(-1.0)  # firm 8 from today, load 9 from the future model
+    assert summer.forecast_date == "2027-04-01"
+    f = by_code(mini)["CAP-002"]
+    assert f.count == 1 and f.examples[0]["season"] == "summer"
+
+
+def test_partial_future_model_is_not_compared(mini_dir):
+    future = lc.run_models(lc.load(str(mini_dir)))[1]
+    assert future.changes is None   # it has demand data only: comparing would report everything as removed
+
+
+def test_comparison_of_full_models(tmp_path):
+    now = {k[:-4]: v for k, v in files().items() if "FUTURE" not in k}
+    write_model(tmp_path, **now)
+    later = {f"F_{k}": v.replace(b"FullModelKind.existing", b"FullModelKind.future").replace(b"2026-10-15", b"2028-04-01") for k, v in now.items()}
+    later["F_EQ"] = later["F_EQ"].replace(b"</rdf:RDF>", obj("Substation", "s2", "Beta 33/11kV").encode() + b"</rdf:RDF>")
+    later["F_SCR"] = later["F_SCR"].replace(b">14.0<", b">16.1<")
+    write_model(tmp_path, **later)
+    c = lc.run_models(lc.load(str(tmp_path)))[1].changes
+    assert c.added == {"Substation": ["Beta 33/11kV"]} and c.removed == {}
+    assert c.fault_levels == [{"node": "N1", "kV": 11.0, "now_kA": 14.0, "future_kA": 16.1, "change": 0.15}]

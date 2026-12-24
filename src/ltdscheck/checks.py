@@ -10,7 +10,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
 from .model import Model
-from .topology import Topology, _float, base_voltages
+from .topology import Topology, _float, base_voltages, build, substation_of
 
 ERROR, WARNING, INFO = "error", "warning", "info"
 
@@ -20,6 +20,13 @@ LINE_X_PER_KM = (0.02, 0.6)
 # special X/R. Anything well outside this band is probably a data entry problem.
 MAKE_BREAK_RATIO = (2.4, 2.8)
 PLACEHOLDER_SWITCH_CURRENT_A = 1.0
+# Transformer impedance on its own rating, percent. GB grid and primary transformers are mostly 10-30%.
+TX_Z_PERCENT = (3.0, 60.0)
+RATED_U_BAND = (0.8, 1.2)  # winding rated voltage / nominal voltage of its node
+# Highest fault level (kA) that common switchgear is made for, by nominal voltage up to and including (kV).
+# A published value above this is more likely a modelling slip than a real fault level.
+FAULT_KA_CEILING = ((15.0, 40.0), (72.5, 40.0), (145.0, 50.0), (float("inf"), 63.0))
+SAME_NODE_TOLERANCE = 0.05
 DUTY_ATTENTION = 0.95  # NGED: duty above 95% of the recorded rating "indicates that further assessment is required"
 
 
@@ -44,6 +51,7 @@ class DutyRow:
     duty_ka: float
     rating_ka: float
     rating_suspect: bool
+    breaker_id: str = ""  # names repeat between substations; ids don't
 
     @property
     def utilisation(self) -> float:
@@ -56,10 +64,63 @@ class HeadroomRow:
     season: str
     firm_mva: float
     max_load_mva: float
+    forecast_load_mva: float | None = None   # from the earliest future model of the same area
+    forecast_firm_mva: float | None = None
+    forecast_date: str = ""
 
     @property
     def headroom_mva(self) -> float:
         return self.firm_mva - self.max_load_mva
+
+    @property
+    def forecast_headroom_mva(self) -> float | None:
+        if self.forecast_load_mva is None:
+            return None
+        return (self.firm_mva if self.forecast_firm_mva is None else self.forecast_firm_mva) - self.forecast_load_mva
+
+
+@dataclass
+class TransformerRow:
+    transformer: str
+    substation: str
+    windings: int
+    hv_kv: float | None
+    lv_kv: float | None
+    rated_s_mva: float | None      # PowerTransformerEnd.ratedS as published
+    limit_mva: float | None        # lowest forward operational limit on the HV winding
+    limit_max_mva: float | None    # highest one, when there are several (seasons, cyclic ratings)
+    z_percent: float | None        # impedance on limit_mva (on ratedS when there is no limit); two windings only
+
+
+@dataclass
+class FaultRow:
+    node: str
+    substation: str
+    kv: float | None
+    busbar: bool
+    three_phase_ka: float | None
+    peak_ka: float | None
+    single_phase_ka: float | None
+    x_over_r: float | None
+
+    @property
+    def three_phase_mva(self) -> float | None:
+        if not self.three_phase_ka or not self.kv:
+            return None
+        return math.sqrt(3) * self.kv * self.three_phase_ka
+
+
+@dataclass
+class UsabilityRow:
+    """How much of one kind of value can be used in a study as published."""
+    what: str
+    usable: int
+    total: int
+    note: str
+
+    @property
+    def share(self) -> float:
+        return self.usable / self.total if self.total else 0.0
 
 
 def _ex(model: Model, ids, n=10, **extra):
@@ -71,10 +132,59 @@ def _ex(model: Model, ids, n=10, **extra):
     return out
 
 
-def _substation_of(model: Model, equipment: str) -> str:
-    cont = model.get(equipment).get("Equipment.EquipmentContainer", "")
-    sub = model.get(cont).get("VoltageLevel.Substation") or (cont if model.classes.get(cont) == "Substation" else "")
-    return model.name(sub) if sub else model.name(cont)
+def _breaker_ratings(a: dict[str, str]) -> tuple[float | None, float | None, float | None, float | None]:
+    """(breaking 3-phase, making 3-phase, breaking 1-phase, making 1-phase) in kA.
+
+    NGED publishes separate three- and single-phase capacities. The Ofgem profile also allows one
+    breakingCapacity / makingCapacity, which is used for both. Plain CGMES gives that in amperes.
+    """
+    def ka(*names: str) -> float | None:
+        for n in names:
+            v = _float(a.get(n))
+            if v:
+                return v / 1000 if v > 1000 else v
+        return None
+    any_b, any_m = "ProtectedSwitch.breakingCapacity", "ProtectedSwitch.makingCapacity"
+    return (ka("Breaker.shortCircuitBreakingCapacity3Phase", any_b), ka("Breaker.shortCircuitMakingCapacity3Phase", any_m),
+            ka("Breaker.shortCircuitBreakingCapacity1Phase", any_b), ka("Breaker.shortCircuitMakingCapacity1Phase", any_m))
+
+
+def _limits_by_equipment(model: Model) -> dict[tuple[str, str], list[tuple[float, str]]]:
+    """Forward operational limits: (equipment id, terminal id or '') -> [(value, 'MVA' or 'A')]."""
+    out: dict[tuple[str, str], list[tuple[float, str]]] = defaultdict(list)
+    for cls, unit in (("ApparentPowerLimit", "MVA"), ("CurrentLimit", "A")):
+        for _k, a in model.of(cls):
+            v = _float(a.get(f"{cls}.normalValue")) or _float(a.get(f"{cls}.value"))
+            kind = model.get(a.get("OperationalLimit.OperationalLimitType"))
+            if not v or v <= 0 or kind.get("OperationalLimitType.transformerReverseFlow") == "true":
+                continue
+            ls = model.get(a.get("OperationalLimit.OperationalLimitSet"))
+            term = ls.get("OperationalLimitSet.Terminal", "")
+            eq = model.get(term).get("Terminal.ConductingEquipment") or ls.get("OperationalLimitSet.Equipment")
+            if eq:
+                out[(eq, term)].append((v, unit))
+    return out
+
+
+# ---------------------------------------------------------------- references
+
+_KEY_REFERENCES = ("Terminal.ConductingEquipment", "Terminal.ConnectivityNode", "Equipment.EquipmentContainer",
+                   "ConductingEquipment.BaseVoltage", "VoltageLevel.BaseVoltage", "VoltageLevel.Substation",
+                   "PowerTransformerEnd.PowerTransformer", "TransformerEnd.Terminal",
+                   "ShortCircuitResultNode.ConnectivityNode")
+
+
+def check_references(model: Model) -> list[Finding]:
+    broken = [(oid, ref) for oid, a in model.attrs.items() for ref in _KEY_REFERENCES
+              if (target := a.get(ref)) and target not in model.classes]
+    if not broken:
+        return []
+    kinds = Counter(ref for _o, ref in broken)
+    return [Finding("REF-001", ERROR, "References to objects that aren't in the model",
+                    "The published files point at objects they don't contain, so parts of the network can't be connected up. "
+                    "Check that every profile was downloaded. By reference: "
+                    + ", ".join(f"{r} x{n:,}" for r, n in kinds.most_common(4)) + ".", len(broken),
+                    [{"name": model.name(o), "class": model.classes.get(o, ""), "reference": r} for o, r in broken[:10]])]
 
 
 # ---------------------------------------------------------------- topology
@@ -97,6 +207,12 @@ def check_topology(model: Model, topo: Topology) -> list[Finding]:
         out.append(Finding("TOPO-002", WARNING, "Branches or switches connected at one end only",
                            "These should join two nodes but have fewer than two connected terminals.",
                            len(topo.short_connections), _ex(model, topo.short_connections)))
+    if topo.voltage_conflicts:
+        out.append(Finding("TOPO-003", ERROR, "Nodes with equipment of different nominal voltages",
+                           "Lines, switches and busbars meeting at one node must share a nominal voltage; only a "
+                           "transformer can join two. Any study on these nodes will use the wrong base.",
+                           len(topo.voltage_conflicts),
+                           _ex(model, topo.voltage_conflicts, kV=lambda n: " / ".join(f"{u:g}" for u in topo.voltage_conflicts[n]))))
     return out
 
 
@@ -129,6 +245,13 @@ def check_lines(model: Model) -> list[Finding]:
                            f"Positive-sequence reactance is outside {LINE_X_PER_KM[0]}-{LINE_X_PER_KM[1]} ohm/km. "
                            "Often a length in metres instead of km, or impedance entered for the whole circuit.",
                            len(odd_x), _ex(model, odd_x, x_ohm_per_km=xk)))
+    limited = {eq for eq, _t in _limits_by_equipment(model)}
+    lines = [k for k, _a in model.of("ACLineSegment")]
+    unlimited = [k for k in lines if k not in limited]
+    if unlimited:
+        out.append(Finding("LINE-005", WARNING, "Line sections with no thermal rating",
+                           f"{len(unlimited)} of {len(lines)} line sections have no current or apparent power limit, "
+                           "so their loading can't be checked.", len(unlimited), _ex(model, unlimited)))
     if no_zero:
         out.append(Finding("LINE-004", WARNING, "Line sections with no zero-sequence impedance",
                            "Earth-fault levels can't be calculated without r0 and x0.", len(no_zero), _ex(model, no_zero)))
@@ -137,21 +260,80 @@ def check_lines(model: Model) -> list[Finding]:
 
 # ---------------------------------------------------------------- transformers
 
-def check_transformers(model: Model) -> list[Finding]:
+def transformer_table(model: Model, topo: Topology) -> list[TransformerRow]:
+    ends: dict[str, list[dict]] = defaultdict(list)
+    for _k, a in model.of("PowerTransformerEnd"):
+        ends[a.get("PowerTransformerEnd.PowerTransformer", "")].append(a)
+    limits = _limits_by_equipment(model)
+    rows = []
+    for t, _a in model.of("PowerTransformer"):
+        es = sorted(ends.get(t, []), key=lambda e: (_float(e.get("TransformerEnd.endNumber")) or 9,
+                                                    -(_float(e.get("PowerTransformerEnd.ratedU")) or 0)))
+        volts = [u for e in es if (u := _float(e.get("PowerTransformerEnd.ratedU")))]
+        rated = max((v for e in es if (v := _float(e.get("PowerTransformerEnd.ratedS")))), default=None)
+        mva: list[float] = []
+        # The HV winding carries the rating; fall back to the other windings, then to limits on the unit itself.
+        for term, u in [(e.get("TransformerEnd.Terminal", ""), _float(e.get("PowerTransformerEnd.ratedU"))) for e in es] + [("", None)]:
+            for v, unit in limits.get((t, term), []):
+                if unit == "MVA":
+                    mva.append(v)
+                elif u:
+                    mva.append(math.sqrt(3) * u * v / 1000)
+            if mva:
+                break
+        base = min(mva) if mva else rated
+        z = None
+        if len(es) == 2 and base and len(volts) == 2:
+            # r and x may be given on either winding, each in ohms at that winding's own voltage
+            r = sum((_float(e.get("PowerTransformerEnd.r")) or 0) / _float(e["PowerTransformerEnd.ratedU"]) ** 2 for e in es)
+            x = sum((_float(e.get("PowerTransformerEnd.x")) or 0) / _float(e["PowerTransformerEnd.ratedU"]) ** 2 for e in es)
+            z = 100 * base * math.hypot(r, x) or None
+        rows.append(TransformerRow(model.name(t), substation_of(model, topo, t), len(es), max(volts, default=None),
+                                   min(volts, default=None), rated, min(mva, default=None), max(mva, default=None), z))
+    rows.sort(key=lambda r: (r.substation, r.transformer))
+    return rows
+
+
+def check_transformers(model: Model, topo: Topology, rows: list[TransformerRow]) -> list[Finding]:
     out = []
     ends = list(model.of("PowerTransformerEnd"))
-    rated = Counter(a.get("PowerTransformerEnd.ratedS") for _k, a in ends)
+    rated = Counter(v for _k, a in ends if (v := a.get("PowerTransformerEnd.ratedS")))
     if len(ends) > 10 and rated:
         value, n = rated.most_common(1)[0]
         if n / len(ends) > 0.9:
             out.append(Finding("TX-001", WARNING, "Almost every transformer has the same rated power",
                                f"{n} of {len(ends)} transformer windings have ratedS = {value} MVA. That is usually the "
                                "study's calculation base, not the nameplate rating, so percentage impedance worked out "
-                               "from ratedS is wrong. Take ratings from the operational limits instead.", n))
-    missing = [k for k, a in ends if not _float(a.get("PowerTransformerEnd.ratedU")) or a.get("PowerTransformerEnd.x") in (None, "")]
+                               "from ratedS is wrong. The transformer table uses the operational limits instead.", n))
+    missing = [k for k, a in ends if not _float(a.get("PowerTransformerEnd.ratedU")) or _float(a.get("PowerTransformerEnd.x")) is None]
     if missing:
         out.append(Finding("TX-002", ERROR, "Transformer windings missing rated voltage or reactance",
                            "Without these the transformer impedance is unknown.", len(missing), _ex(model, missing)))
+    differ = [r for r in rows if r.limit_mva and r.rated_s_mva and not (r.limit_mva * 0.95 <= r.rated_s_mva <= r.limit_max_mva * 1.05)]
+    if differ:
+        out.append(Finding("TX-003", INFO, "Transformers whose ratedS differs from their operational limits",
+                           f"{len(differ)} of {len(rows)} transformers. The operational limits are normally the usable rating, "
+                           "so they are used for the ratings and percentage impedances in this report.", len(differ),
+                           [{"transformer": r.transformer, "substation": r.substation, "ratedS_MVA": r.rated_s_mva,
+                             "limit_MVA": round(r.limit_mva, 2)} for r in differ[:10]]))
+    odd = [r for r in rows if r.z_percent and r.limit_mva and not (TX_Z_PERCENT[0] <= r.z_percent <= TX_Z_PERCENT[1])]
+    if odd:
+        out.append(Finding("TX-004", WARNING, "Transformer impedance outside the usual range",
+                           f"Impedance on the transformer's own rating is outside {TX_Z_PERCENT[0]:g}-{TX_Z_PERCENT[1]:g}%. "
+                           "Usually an impedance on the wrong base, or a rating that isn't the transformer's.", len(odd),
+                           [{"transformer": r.transformer, "substation": r.substation, "limit_MVA": round(r.limit_mva, 2),
+                             "z_percent": round(r.z_percent, 1)} for r in odd[:10]]))
+    wrong_u = []
+    for k, a in ends:
+        u = _float(a.get("PowerTransformerEnd.ratedU"))
+        un = topo.node_voltage.get(model.get(a.get("TransformerEnd.Terminal")).get("Terminal.ConnectivityNode", ""))
+        if u and un and not (RATED_U_BAND[0] <= u / un <= RATED_U_BAND[1]):
+            wrong_u.append((k, u, un))
+    if wrong_u:
+        out.append(Finding("TX-005", ERROR, "Transformer windings connected at the wrong voltage",
+                           "The winding's rated voltage is more than 20% away from the nominal voltage of the node it is "
+                           "connected to, which suggests swapped windings or a wrong connection.", len(wrong_u),
+                           [{"name": model.name(k), "ratedU_kV": u, "node_kV": un} for k, u, un in wrong_u[:10]]))
     return out
 
 
@@ -168,20 +350,19 @@ def check_switchgear(model: Model) -> list[Finding]:
                                "Don't use these values for thermal studies.", len(ph), _ex(model, ph, n=5)))
     odd = []
     for k, a in model.of("Breaker"):
-        b, m = _float(a.get("Breaker.shortCircuitBreakingCapacity3Phase")), _float(a.get("Breaker.shortCircuitMakingCapacity3Phase"))
+        b, m, _b1, _m1 = _breaker_ratings(a)
         if b and m and not (MAKE_BREAK_RATIO[0] <= m / b <= MAKE_BREAK_RATIO[1]):
             odd.append(k)
     if odd:
-        combos = Counter((model.get(k).get("Breaker.shortCircuitBreakingCapacity3Phase"),
-                          model.get(k).get("Breaker.shortCircuitMakingCapacity3Phase")) for k in odd)
+        combos = Counter(_breaker_ratings(model.get(k))[:2] for k in odd)
         out.append(Finding("SW-002", WARNING, "Breaker making rating doesn't match its breaking rating",
                            "Making capacity is normally 2.5 times the breaking capacity (IEC 62271-100; 2.6-2.7 for "
                            "60 Hz or high X/R). Most common (breaking kA, making kA) pairs: "
-                           + ", ".join(f"{b}/{m} x{n}" for (b, m), n in combos.most_common(4)) + ". Making duty for "
+                           + ", ".join(f"{b:g}/{m:g} x{n}" for (b, m), n in combos.most_common(4)) + ". Making duty for "
                            "these breakers is reported but marked as based on a suspect rating.",
                            len(odd), _ex(model, odd, n=5)))
     if model.has_profile("shortCircuit"):
-        unrated = [k for k, a in model.of("Breaker") if not _float(a.get("Breaker.shortCircuitBreakingCapacity3Phase"))]
+        unrated = [k for k, a in model.of("Breaker") if not _breaker_ratings(a)[0]]
         if unrated:
             out.append(Finding("SW-003", WARNING, "Breakers with no short-circuit rating",
                                "Switchgear duty can't be assessed for these.", len(unrated), _ex(model, unrated)))
@@ -191,20 +372,42 @@ def check_switchgear(model: Model) -> list[Finding]:
 # ---------------------------------------------------------------- fault levels
 
 def _results_by_node(model: Model) -> dict[str, dict[str, dict]]:
+    """Published fault results: node id -> fault kind -> attributes."""
     res: dict[str, dict[str, dict]] = defaultdict(dict)
-    for _k, a in model.of("ShortCircuitResultNode"):
-        kind = a.get("ShortCircuitResult.faultKind", "").split("#")[-1].split(".")[-1]
-        node = a.get("ShortCircuitResultNode.ConnectivityNode")
-        if node and kind:
-            res[node][kind] = a
+    for cls in ("ShortCircuitResultNode", "StateShortCircuitResult"):
+        for _k, a in model.of(cls):
+            kind = a.get("ShortCircuitResult.faultKind", "").split("#")[-1].split(".")[-1]
+            node = (a.get("ShortCircuitResultNode.ConnectivityNode")
+                    or model.get(a.get("StateShortCircuitResult.Terminal")).get("Terminal.ConnectivityNode"))
+            if not node or not kind:
+                continue
+            # More than one result for a node (several running arrangements): keep the most onerous.
+            old, new = res[node].get(kind), _float(a.get("ShortCircuitResult.symmetricalBreakingCurrent")) or 0
+            if old is None or new > (_float(old.get("ShortCircuitResult.symmetricalBreakingCurrent")) or 0):
+                res[node][kind] = a
     return res
 
 
-def check_fault_results(model: Model, topo: Topology) -> list[Finding]:
-    if not model.has_profile("shortCircuitResult"):
+def fault_table(model: Model, topo: Topology) -> list[FaultRow]:
+    busbars = {n for k, _a in model.of("BusbarSection") for n in topo.nodes_of(k)}
+    rows = []
+    for node, kinds in _results_by_node(model).items():
+        a3, a1 = kinds.get("threePhase", {}), kinds.get("singlePhase", {})
+        r, x = _float(a3.get("ShortCircuitResultNode.systemR")), _float(a3.get("ShortCircuitResultNode.systemX"))
+        sub = topo.node_substation.get(node)
+        rows.append(FaultRow(model.name(node), model.name(sub) if sub else "", topo.node_voltage.get(node), node in busbars,
+                             _float(a3.get("ShortCircuitResult.symmetricalBreakingCurrent")),
+                             _float(a3.get("ShortCircuitResult.peakCurrent")),
+                             _float(a1.get("ShortCircuitResult.symmetricalBreakingCurrent")), x / r if r and x else None))
+    rows.sort(key=lambda r: (-(r.kv or 0), -(r.three_phase_ka or 0)))
+    return rows
+
+
+def check_fault_results(model: Model, topo: Topology, rows: list[FaultRow]) -> list[Finding]:
+    res = _results_by_node(model)
+    if not res:
         return []
     out = []
-    res = _results_by_node(model)
     ratios, bad = [], []
     for node, kinds in res.items():
         a, u = kinds.get("threePhase"), topo.node_voltage.get(node)
@@ -236,19 +439,38 @@ def check_fault_results(model: Model, topo: Topology) -> list[Finding]:
     if missing:
         out.append(Finding("FL-002", WARNING, "Busbars with no published fault level",
                            "These busbar nodes have no short-circuit result.", len(missing), _ex(model, missing)))
+    high = [r for r in rows if r.kv and r.three_phase_ka and r.three_phase_ka > next(c for u, c in FAULT_KA_CEILING if r.kv <= u)]
+    if high:
+        out.append(Finding("FL-003", WARNING, "Fault levels higher than switchgear is normally made for",
+                           "Real networks are designed to stay within switchgear ratings, so these are more likely a modelling "
+                           "slip, such as a missing impedance, than a true fault level.", len(high),
+                           [{"node": r.node, "substation": r.substation, "kV": r.kv, "fault_kA": r.three_phase_ka} for r in high[:10]]))
+    uneven = []
+    for sw, n1, n2 in topo.closed_switches:
+        i1, i2 = (_float(res.get(n, {}).get("threePhase", {}).get("ShortCircuitResult.symmetricalBreakingCurrent")) for n in (n1, n2))
+        if i1 and i2 and abs(i1 - i2) > SAME_NODE_TOLERANCE * max(i1, i2):
+            uneven.append((sw, i1, i2))
+    if uneven:
+        out.append(Finding("FL-004", INFO, "Different fault levels on the two sides of a closed switch",
+                           "A closed switch has almost no impedance, so both sides should have the same fault level. A difference "
+                           "above 5% suggests the results came from a different running arrangement than the model shows.",
+                           len(uneven), [{"switch": model.name(k), "side_1_kA": a, "side_2_kA": b} for k, a, b in uneven[:10]]))
     return out
+
+
+def _make_break_suspect(breaking: float | None, making: float | None) -> bool:
+    return bool(breaking and making and not (MAKE_BREAK_RATIO[0] <= making / breaking <= MAKE_BREAK_RATIO[1]))
 
 
 def switchgear_duty(model: Model, topo: Topology) -> list[DutyRow]:
     """Worst published fault duty at each breaker's terminals against its recorded ratings."""
-    if not (model.has_profile("shortCircuitResult") and model.has_profile("shortCircuit")):
-        return []
     res = _results_by_node(model)
+    if not res:
+        return []
     rows = []
     for k, a in model.of("Breaker"):
-        b3, m3 = _float(a.get("Breaker.shortCircuitBreakingCapacity3Phase")), _float(a.get("Breaker.shortCircuitMakingCapacity3Phase"))
-        b1, m1 = _float(a.get("Breaker.shortCircuitBreakingCapacity1Phase")), _float(a.get("Breaker.shortCircuitMakingCapacity1Phase"))
-        suspect = bool(b3 and m3 and not (MAKE_BREAK_RATIO[0] <= m3 / b3 <= MAKE_BREAK_RATIO[1]))
+        b3, m3, b1, m1 = _breaker_ratings(a)
+        substation, suspect = substation_of(model, topo, k), _make_break_suspect(b3, m3)
         best: dict[str, DutyRow] = {}
         for node in topo.nodes_of(k):
             for kind, rating_b, rating_m in (("threePhase", b3, m3), ("singlePhase", b1, m1)):
@@ -260,8 +482,8 @@ def switchgear_duty(model: Model, topo: Topology) -> list[DutyRow]:
                     v = _float(s.get("ShortCircuitResult." + field_))
                     if not v or not rating:
                         continue
-                    row = DutyRow(model.name(k), _substation_of(model, k), model.name(node), topo.node_voltage.get(node),
-                                  kind, quantity, v, rating, suspect and quantity == "making")
+                    row = DutyRow(model.name(k), substation, model.name(node), topo.node_voltage.get(node),
+                                  kind, quantity, v, rating, quantity == "making" and (suspect or _make_break_suspect(rating_b, rating_m)), k)
                     if quantity not in best or row.utilisation > best[quantity].utilisation:
                         best[quantity] = row
         rows.extend(best.values())
@@ -295,30 +517,87 @@ def check_duty(rows: list[DutyRow]) -> list[Finding]:
 
 # ---------------------------------------------------------------- demand capacity
 
-def demand_headroom(model: Model) -> list[HeadroomRow]:
-    firm = {a.get("FirmCapacity.DemandGroup"): a for _k, a in model.of("FirmCapacity")}
-    load = {a.get("MaxNonCoincidentLoad.DemandGroup"): a for _k, a in model.of("MaxNonCoincidentLoad")}
-    rows = []
-    for g, _a in model.of("DemandGroup"):
-        f, m = firm.get(g, {}), load.get(g, {})
+def _seasonal(model: Model) -> tuple[dict, dict]:
+    """(firm capacity, maximum load) as {(group id, season): value}.
+
+    NGED uses DemandGroup / MaxNonCoincidentLoad; the 2024 Ofgem profile uses BusbarGroup / MaximumLoading.
+    """
+    firm, load = {}, {}
+    for _k, a in model.of("FirmCapacity"):
+        g = a.get("FirmCapacity.DemandGroup") or a.get("FirmCapacity.BusbarGroup")
         for season in ("Winter", "Summer"):
-            fv, mv = _float(f.get("FirmCapacity.firmCapacity" + season)), _float(m.get("MaxNonCoincidentLoad.maxLoading" + season))
-            if fv is not None and mv is not None:
-                rows.append(HeadroomRow(model.name(g), season.lower(), fv, mv))
-    rows.sort(key=lambda r: r.headroom_mva)
+            if g and (v := _float(a.get("FirmCapacity.firmCapacity" + season))) is not None:
+                firm[g, season] = v
+    for cls in ("MaxNonCoincidentLoad", "MaximumLoading"):
+        for _k, a in model.of(cls):
+            g = a.get(f"{cls}.DemandGroup") or a.get(f"{cls}.BusbarGroup")
+            for season in ("Winter", "Summer"):
+                if g and (v := _float(a.get(f"{cls}.maxLoading{season}"))) is not None:
+                    load[g, season] = max(v, load.get((g, season), v))
+    return firm, load
+
+
+def demand_headroom(model: Model, forecast: Model | None = None) -> list[HeadroomRow]:
+    """Firm capacity against maximum load for each demand group, with the next forecast year if given."""
+    firm, load = _seasonal(model)
+    f_firm, f_load = _seasonal(forecast) if forecast else ({}, {})
+    rows = [HeadroomRow(model.name(g), season.lower(), firm[g, season], v, f_load.get((g, season)), f_firm.get((g, season)),
+                        forecast.scenario_time[:10] if forecast and (g, season) in f_load else "")
+            for (g, season), v in load.items() if (g, season) in firm]
+    rows.sort(key=lambda r: (r.headroom_mva, r.demand_group))
     return rows
 
 
 def check_capacity(rows: list[HeadroomRow]) -> list[Finding]:
+    out = []
     over = [r for r in rows if r.headroom_mva < 0]
-    if not over:
-        return []
-    return [Finding("CAP-001", WARNING, "Demand groups loaded above firm capacity",
-                    "The published maximum load is higher than the firm capacity (the capacity left after the worst "
-                    "single outage). Usually managed operationally or by planned reinforcement; worth asking about "
-                    "before planning a new demand connection here.", len(over),
-                    [{"demand_group": r.demand_group, "season": r.season, "firm_MVA": r.firm_mva,
-                      "max_load_MVA": r.max_load_mva, "headroom_MVA": round(r.headroom_mva, 2)} for r in over[:10]])]
+    if over:
+        out.append(Finding("CAP-001", WARNING, "Demand groups loaded above firm capacity",
+                           "The published maximum load is higher than the firm capacity (the capacity left after the worst "
+                           "single outage). Usually managed operationally or by planned reinforcement; worth asking about "
+                           "before planning a new demand connection here. Counted per season.", len(over),
+                           [{"demand_group": r.demand_group, "season": r.season, "firm_MVA": r.firm_mva,
+                             "max_load_MVA": r.max_load_mva, "headroom_MVA": round(r.headroom_mva, 2)} for r in over[:10]]))
+    soon = sorted((r for r in rows if r.headroom_mva >= 0 and (r.forecast_headroom_mva or 0) < 0), key=lambda r: r.forecast_headroom_mva)
+    if soon:
+        out.append(Finding("CAP-002", WARNING, "Demand groups forecast to go above firm capacity",
+                           f"Within firm capacity today, but not in the operator's {soon[0].forecast_date} model.", len(soon),
+                           [{"demand_group": r.demand_group, "season": r.season, "headroom_now_MVA": round(r.headroom_mva, 2),
+                             "headroom_forecast_MVA": round(r.forecast_headroom_mva, 2), "date": r.forecast_date} for r in soon[:10]]))
+    return out
+
+
+# ---------------------------------------------------------------- usability
+
+def usability(model: Model, transformers: list[TransformerRow]) -> list[UsabilityRow]:
+    """How much of each kind of value is there and believable. Groups with nothing published are left out."""
+    lines = [a for _k, a in model.of("ACLineSegment")]
+    limited = {eq for eq, _t in _limits_by_equipment(model)}
+    breakers = [a for _k, a in model.of("Breaker")]
+    ratings = [_breaker_ratings(a) for a in breakers]
+    firm, load = _seasonal(model)
+    firm_groups, load_groups = {g for g, _s in firm}, {g for g, _s in load}
+    busbars = {t.get("Terminal.ConnectivityNode") for _k, t in model.of("Terminal")
+               if model.classes.get(t.get("Terminal.ConductingEquipment", "")) == "BusbarSection"} - {None}
+    results = _results_by_node(model)
+
+    def line_ok(a: dict) -> bool:
+        r, x = _float(a.get("ACLineSegment.r")), _float(a.get("ACLineSegment.x"))
+        return r is not None and r >= 0 and x is not None and x > 0
+
+    rows = [
+        UsabilityRow("Line impedance", sum(map(line_ok, lines)), len(lines), "r and x present and physical"),
+        UsabilityRow("Line thermal rating", sum(k in limited for k in model.ids("ACLineSegment")), len(lines), "at least one operational limit"),
+        UsabilityRow("Transformer rating", sum(t.limit_mva is not None for t in transformers), len(transformers), "from operational limits, not ratedS"),
+        UsabilityRow("Breaker continuous rating", sum((_float(a.get("Switch.ratedCurrent")) or 0) > PLACEHOLDER_SWITCH_CURRENT_A for a in breakers),
+                     len(breakers), "above the 1 A placeholder"),
+        UsabilityRow("Breaker breaking rating", sum(r[0] is not None for r in ratings), len(breakers), "present"),
+        UsabilityRow("Breaker making rating", sum(bool(r[1]) and not _make_break_suspect(r[0], r[1]) for r in ratings),
+                     len(breakers), "present and about 2.5 x breaking"),
+        UsabilityRow("Busbar fault level", sum(n in results for n in busbars), len(busbars), "a published result at the busbar"),
+        UsabilityRow("Demand group headroom", len(firm_groups & load_groups), len(firm_groups | load_groups), "both firm capacity and maximum load"),
+    ]
+    return [r for r in rows if r.total]
 
 
 # ---------------------------------------------------------------- all
@@ -343,16 +622,54 @@ def summary(model: Model) -> dict:
 _ORDER = {ERROR: 0, WARNING: 1, INFO: 2}
 
 
-def run_all(model: Model, topo: Topology | None = None):
-    """Run every check. Returns (summary, findings, switchgear duty rows, demand headroom rows)."""
-    from .topology import build
+@dataclass
+class Result:
+    """Everything ltds-check worked out for one model."""
+    summary: dict
+    findings: list[Finding]
+    duty: list[DutyRow]
+    headroom: list[HeadroomRow]
+    transformers: list[TransformerRow] = field(default_factory=list)
+    faults: list[FaultRow] = field(default_factory=list)
+    usability: list[UsabilityRow] = field(default_factory=list)
+    changes: "object | None" = None   # compare.Changes against the existing model, for future models
+
+
+def check_model(model: Model, topo: Topology | None = None, forecast: Model | None = None) -> Result:
+    """Run every check on one model. `forecast` adds the next forecast year to the demand headroom."""
     topo = topo or build(model)
-    duty = switchgear_duty(model, topo)
-    headroom = demand_headroom(model)
-    findings = (check_topology(model, topo) + check_lines(model) + check_transformers(model) + check_switchgear(model)
-                + check_fault_results(model, topo) + check_duty(duty) + check_capacity(headroom))
+    duty, headroom = switchgear_duty(model, topo), demand_headroom(model, forecast)
+    transformers, faults = transformer_table(model, topo), fault_table(model, topo)
+    findings = (check_references(model) + check_topology(model, topo) + check_lines(model)
+                + check_transformers(model, topo, transformers) + check_switchgear(model)
+                + check_fault_results(model, topo, faults) + check_duty(duty) + check_capacity(headroom))
     findings.sort(key=lambda f: (_ORDER[f.severity], f.code))
-    return summary(model), findings, duty, headroom
+    return Result(summary(model), findings, duty, headroom, transformers, faults, usability(model, transformers))
 
 
-__all__ = ["Finding", "DutyRow", "HeadroomRow", "run_all", "switchgear_duty", "demand_headroom", "base_voltages"]
+def run_all(model: Model, topo: Topology | None = None):
+    """Run every check on one model. Returns (summary, findings, switchgear duty rows, demand headroom rows)."""
+    r = check_model(model, topo)
+    return r.summary, r.findings, r.duty, r.headroom
+
+
+def run_models(models: list[Model]) -> list[Result]:
+    """Check several models together, matching each area's existing network with its future ones."""
+    from .compare import compare
+    results = []
+    for m in models:
+        same_area = [o for o in models if o.licence_area == m.licence_area and o is not m]
+        if m.kind == "existing":
+            future = sorted((o for o in same_area if o.kind != "existing" and o.scenario_time > m.scenario_time and _seasonal(o)[1]),
+                            key=lambda o: o.scenario_time)
+            results.append(check_model(m, forecast=future[0] if future else None))
+        else:
+            now = [o for o in same_area if o.kind == "existing"]
+            r = check_model(m)
+            r.changes = compare(max(now, key=lambda o: o.scenario_time), m) if now else None
+            results.append(r)
+    return results
+
+
+__all__ = ["Finding", "DutyRow", "HeadroomRow", "TransformerRow", "FaultRow", "UsabilityRow", "Result", "check_model",
+           "run_all", "run_models", "switchgear_duty", "demand_headroom", "transformer_table", "fault_table", "base_voltages"]
