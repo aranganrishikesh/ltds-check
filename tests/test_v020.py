@@ -1,9 +1,15 @@
 """Transformers, fault levels, forecasts, comparison, demo network, exports and error handling."""
+import csv
+import io
+import pathlib
 
 import pytest
 from conftest import about, doc, files, obj, term
 
 import ltdscheck as lc
+from ltdscheck.cli import main
+from ltdscheck.demo import demo_zip
+from ltdscheck.report import to_markdown, write
 
 
 def write_model(folder, **profiles):
@@ -19,6 +25,13 @@ def by_code(result):
 @pytest.fixture
 def mini(mini_dir):
     return lc.run_models(lc.load(str(mini_dir)))[0]
+
+
+@pytest.fixture(scope="module")
+def demo(tmp_path_factory):
+    p = tmp_path_factory.mktemp("demo") / "demo.zip"
+    p.write_bytes(demo_zip())
+    return lc.run_models(lc.load(str(p)))
 
 
 # ---- transformers
@@ -146,3 +159,73 @@ def test_comparison_of_full_models(tmp_path):
     c = lc.run_models(lc.load(str(tmp_path)))[1].changes
     assert c.added == {"Substation": ["Beta 33/11kV"]} and c.removed == {}
     assert c.fault_levels == [{"node": "N1", "kV": 11.0, "now_kA": 14.0, "future_kA": 16.1, "change": 0.15}]
+
+
+# ---- demo network
+
+def test_demo_network(demo):
+    existing, future = demo
+    assert existing.summary["licence_area"] == "DEMO"
+    # Built from its own impedances, so the results must agree with them and every breaker must find its substation
+    codes = by_code(existing)
+    assert not {"FL-001", "FL-003", "FL-004", "TOPO-001", "TOPO-003", "REF-001", "TX-004", "TX-005"} & set(codes)
+    assert {"DUTY-B", "CAP-001", "CAP-002", "SW-001", "SW-002", "TX-001", "LINE-003"} <= set(codes)
+    assert all("/" in d.substation or "GSP" in d.substation for d in existing.duty)
+    assert all(11.9 < t.z_percent < 26.1 for t in existing.transformers)
+    assert future.changes.fault_levels
+
+
+def test_demo_is_the_same_every_time():
+    assert demo_zip()[100:5000] == demo_zip()[100:5000]
+
+
+# ---- exports
+
+def test_all_formats(demo, tmp_path):
+    names = {pathlib.Path(p).name for p in write(demo, str(tmp_path), ("html", "json", "csv", "md"))}
+    for table in ("switchgear-duty", "demand-headroom", "transformers", "fault-levels"):
+        assert f"demo-existing-2026-10-15-{table}.csv" in names
+    page = (tmp_path / "ltds-check.html").read_text(encoding="utf-8")
+    assert "invented network" in page and page.count("<svg") == 8
+    assert 'src="http' not in page and "@import" not in page   # the report never loads anything
+    assert "| DUTY-B | Check |" in to_markdown(demo)
+
+
+def test_csv_cells_cannot_become_formulas(mini_dir, tmp_path):
+    p = mini_dir / "EQ.xml"
+    p.write_bytes(p.read_bytes().replace(b">Breaker 1<", b">=cmd|'/c calc'!A1<"))
+    write(lc.run_models(lc.load(str(mini_dir))), str(tmp_path / "out"), ("csv",))
+    path = next((tmp_path / "out").glob("*switchgear-duty.csv"))
+    rows = list(csv.DictReader(io.StringIO(path.read_text(encoding="utf-8-sig"))))
+    assert rows[0]["breaker"].startswith("'=cmd")
+
+
+# ---- command line and errors
+
+def test_cli_demo_and_glob(mini_nested_zip, tmp_path, capsys):
+    assert main(["--demo", "-o", str(tmp_path / "a"), "--format", "md"]) == 0
+    assert main([str(mini_nested_zip.parent / "*.zip"), "-o", str(tmp_path / "b")]) == 0  # cmd.exe doesn't expand *
+    assert "Breaker" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("name,data,message", [("bad.zip", b"nope", "can't read this zip"), ("bad.xml", b"<a>", "not valid XML"),
+                                               ("notes.txt", b"hi", "expected a .zip")])
+def test_unreadable_files_are_explained(tmp_path, capsys, name, data, message):
+    (tmp_path / name).write_bytes(data)
+    assert main([str(tmp_path / name), "-o", str(tmp_path / "out")]) == 2
+    err = capsys.readouterr().err
+    assert message in err and name in err
+
+
+def test_missing_file_and_bad_format(tmp_path, capsys):
+    assert main([str(tmp_path / "gone.zip")]) == 2
+    assert "no such file" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        main(["--demo", "--format", "pdf"])
+
+
+def test_nan_is_treated_as_missing(tmp_path):
+    f = files()
+    f["SCR.xml"] = f["SCR.xml"].replace(b">14.0<", b">NaN<")
+    write_model(tmp_path, **{k[:-4]: v for k, v in f.items()})
+    assert all(d.quantity == "making" for d in lc.run_models(lc.load(str(tmp_path)))[0].duty)
