@@ -1,7 +1,9 @@
 """Transformers, fault levels, forecasts, comparison, demo network, exports and error handling."""
 import csv
+import importlib.util
 import io
 import pathlib
+import urllib.error
 
 import pytest
 from conftest import about, doc, files, obj, term
@@ -236,3 +238,38 @@ def test_nan_is_treated_as_missing(tmp_path):
     f["SCR.xml"] = f["SCR.xml"].replace(b">14.0<", b">NaN<")
     write_model(tmp_path, **{k[:-4]: v for k, v in f.items()})
     assert all(d.quantity == "making" for d in lc.run_models(lc.load(str(tmp_path)))[0].duty)
+
+
+# ---- portal download helper
+
+@pytest.fixture
+def fetch():
+    path = pathlib.Path(__file__).parent.parent / "tools" / "fetch_nged.py"
+    spec = importlib.util.spec_from_file_location("fetch_nged", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_portal_refusal_is_reported_as_unavailable(fetch, monkeypatch, tmp_path, capsys):
+    def refuse(url):
+        raise urllib.error.HTTPError(url, 403, "Forbidden", {}, None)
+    monkeypatch.delenv("NGED_API_TOKEN", raising=False)
+    monkeypatch.setattr(fetch, "get", refuse)
+    assert fetch.main("west-midlands", str(tmp_path / "a.zip")) == fetch.UNAVAILABLE
+    assert "403 Forbidden. Try setting NGED_API_TOKEN" in capsys.readouterr().err
+
+
+def test_portal_download(fetch, monkeypatch, tmp_path):
+    listing = b'{"result": {"resources": [{"url": "https://x/ltds-cim-south-west.zip"}]}}'
+    monkeypatch.setattr(fetch, "get", lambda url: io.BytesIO(listing if "package_show" in url else b"PK"))
+    assert fetch.main("south-west", str(tmp_path / "a.zip")) == 0
+    assert (tmp_path / "a.zip").read_bytes() == b"PK"
+    assert fetch.main("south-wales", str(tmp_path / "b.zip")) == fetch.UNAVAILABLE
+
+
+def test_token_is_not_sent_to_another_host(fetch):
+    req = fetch.urllib.request.Request(f"https://{fetch.HOST}/a", headers={"Authorization": "secret"})
+    redirect = fetch.KeepTokenPrivate().redirect_request
+    assert redirect(req, None, 302, "", {}, "https://storage.example/a").get_header("Authorization") is None
+    assert redirect(req, None, 302, "", {}, f"https://{fetch.HOST}/b").get_header("Authorization") == "secret"

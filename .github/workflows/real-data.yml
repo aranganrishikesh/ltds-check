@@ -1,7 +1,11 @@
 name: Real data
 
-# Runs ltds-check on published network models every Monday, and when started by hand,
-# and tries pandapower's CIM import on the same files. Reports are kept as build artifacts.
+# Runs ltds-check on published network models every Monday, and when started by hand, and tries
+# pandapower's LTDS import on the same files. Reports are kept as build artifacts.
+#
+# NGED's portal can refuse anonymous downloads (HTTP 403). To give it a token, add a repository
+# secret called NGED_API_TOKEN. If the portal still refuses or is down, the job says so in a warning
+# and stops there: only a fault in ltds-check itself turns this workflow red.
 on:
   schedule:
     - cron: "17 6 * * 1"
@@ -13,34 +17,51 @@ permissions:
 jobs:
   nged:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
+      max-parallel: 1  # one download at a time from the portal
       matrix:
         area: [west-midlands, east-midlands, south-wales, south-west]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: pip install -e . "pandapower[converter]"
       - name: Download NGED ${{ matrix.area }}
+        id: download
+        env:
+          NGED_API_TOKEN: ${{ secrets.NGED_API_TOKEN }}
+          AREA: ${{ matrix.area }}
         run: |
-          url=$(python - <<'PY'
-          import json, urllib.request
-          meta = json.load(urllib.request.urlopen("https://connecteddata.nationalgrid.co.uk/api/3/action/package_show?id=ltds-common-information-model"))
-          for r in meta["result"]["resources"]:
-              if r["url"].endswith("ltds-cim-${{ matrix.area }}.zip"):
-                  print(r["url"])
-          PY
-          )
-          curl -fsSL "$url" -o area.zip
+          status=0
+          message=$(python tools/fetch_nged.py "$AREA" area.zip 2>&1) || status=$?
+          echo "$message"
+          if [ "$status" = 3 ]; then
+            echo "::warning title=NGED $AREA not checked::$message"
+            echo "**NGED $AREA was not checked.** $message" >> "$GITHUB_STEP_SUMMARY"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          elif [ "$status" != 0 ]; then
+            exit "$status"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: ltds-check
-        run: ltds-check area.zip -o report-${{ matrix.area }}
+        if: steps.download.outputs.ok == 'true'
+        run: |
+          pip install .
+          ltds-check area.zip -o report --format html,json,csv,md
+          cat report/ltds-check.md >> "$GITHUB_STEP_SUMMARY"
       - name: pandapower import
+        if: steps.download.outputs.ok == 'true'
         continue-on-error: true
-        run: python tools/pandapower_check.py area.zip | tee report-${{ matrix.area }}/pandapower.txt
-      - uses: actions/upload-artifact@v4
-        if: always()
+        run: |
+          pip install "pandapower[converter]"
+          python tools/pandapower_check.py area.zip 2>&1 | tee report/pandapower.txt
+      - uses: actions/upload-artifact@v7
+        if: always() && steps.download.outputs.ok == 'true'
         with:
           name: report-${{ matrix.area }}
-          path: report-${{ matrix.area }}/
+          path: report/

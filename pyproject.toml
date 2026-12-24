@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,12 +8,13 @@ version = "0.1.0"
 description = "Engineering checks for GB Long Term Development Statement (LTDS) CIM network models: switchgear fault duty, demand headroom and data quality."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "Arangan Rishikesh Thiruppathi" }]
 keywords = ["power-systems", "cim", "cgmes", "ltds", "fault-level", "distribution-network", "grid"]
 classifiers = [
   "Programming Language :: Python :: 3",
-  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
   "Intended Audience :: Science/Research",
   "Topic :: Scientific/Engineering",
 ]
@@ -27,6 +28,8 @@ ltds-check = "ltdscheck.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/aranganrishikesh/ltds-check"
+Documentation = "https://github.com/aranganrishikesh/ltds-check/blob/main/docs/CHECKS.md"
+Changelog = "https://github.com/aranganrishikesh/ltds-check/blob/main/CHANGELOG.md"
 Issues = "https://github.com/aranganrishikesh/ltds-check/issues"
 
 [tool.setuptools.packages.find]
