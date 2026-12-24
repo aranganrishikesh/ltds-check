@@ -44,6 +44,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           awk -v v="${GITHUB_REF_NAME#v}" 'index($0, "## [" v "]") == 1 {f=1; next} /^## \[/ {f=0} f' CHANGELOG.md > notes.md
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            echo "Release $GITHUB_REF_NAME already exists; leaving it as it is."
+            exit 0
+          fi
           gh release create "$GITHUB_REF_NAME" dist/* --title "ltds-check $GITHUB_REF_NAME" --notes-file notes.md
 
   # Optional. Set up a trusted publisher on pypi.org (repository ltds-check, workflow release.yml,
