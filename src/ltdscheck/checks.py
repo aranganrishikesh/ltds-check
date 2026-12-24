@@ -143,6 +143,12 @@ class UsabilityRow:
         return self.usable / self.total if self.total else 0.0
 
 
+def _most_at(places) -> str:
+    """'Boston (17), Kirton (9)': where a finding clusters, which usually points to its cause."""
+    counts = Counter(p for p in places if p)
+    return ", ".join(f"{name} ({n})" for name, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:5])
+
+
 def _ex(model: Model, ids, n=10, **extra):
     out = []
     for i in list(ids)[:n]:
@@ -480,6 +486,10 @@ def check_fault_results(model: Model, topo: Topology, rows: list[FaultRow]) -> l
         return []
     out = []
     ratios, bad = [], []
+
+    def place(node: str) -> str:
+        return model.name(topo.node_substation.get(node))
+
     for node, kinds in res.items():
         a, u = kinds.get("threePhase"), topo.node_voltage.get(node)
         if not a or not u:
@@ -501,10 +511,12 @@ def check_fault_results(model: Model, topo: Topology, rows: list[FaultRow]) -> l
                            f"published source R and X (c = 1.1). Ratio: median {s[len(s) // 2]:.2f}, "
                            f"5th-95th percentile {s[len(s) // 20]:.2f}-{s[-max(1, len(s) // 20)]:.2f}.", len(s)))
     if bad:
+        bad.sort(key=lambda b: -max(b[1] - 1, abs(b[2] - 1)))
         out.append(Finding("FL-001", WARNING, "Fault results that don't match their own source impedance",
                            "Breaking current above the IEC 60909 initial current, or peak current more than 10-20% away "
-                           "from the IEC peak-factor estimate.", len(bad),
-                           [{"name": model.name(n), "breaking_over_initial": rb, "peak_ratio": rp} for n, rb, rp in bad[:10]]))
+                           "from the IEC peak-factor estimate."
+                           + (f" Most are at: {places}." if (places := _most_at(place(n) for n, _rb, _rp in bad)) else ""), len(bad),
+                           [{"name": model.name(n), "substation": place(n), "breaking_over_initial": rb, "peak_ratio": rp} for n, rb, rp in bad[:10]]))
     busbar_nodes = {n for k, _a in model.of("BusbarSection") for n in topo.nodes_of(k)}
     missing = sorted(busbar_nodes - set(res))
     if missing:
@@ -571,7 +583,7 @@ def check_duty(rows: list[DutyRow]) -> list[Finding]:
         over = [r for r in q if r.utilisation >= 1]
         attn = [r for r in q if r.utilisation >= DUTY_ATTENTION]
         if attn:
-            subs = sorted({r.substation for r in attn})
+            subs = {r.substation: r for r in reversed(attn)}  # the worst breaker at each, as rows are worst first
             out.append(Finding(f"DUTY-{'B' if quantity == 'breaking' else 'M'}", WARNING,
                                f"Switchgear {quantity} duty at or above {DUTY_ATTENTION:.0%} of the recorded rating",
                                f"{len(attn)} breakers at {len(subs)} substations ({len(over)} at or above 100%). "
@@ -582,7 +594,7 @@ def check_duty(rows: list[DutyRow]) -> list[Finding]:
                                len(attn),
                                [{"substation": r.substation, "breaker": r.breaker, "kV": r.kv, "fault": r.fault,
                                  "duty_kA": r.duty_ka, "rating_kA": r.rating_ka, "utilisation": round(r.utilisation, 3)}
-                                for r in attn[:10]]))
+                                for r in sorted(subs.values(), key=lambda r: -r.utilisation)[:10]]))
     return out
 
 
@@ -751,6 +763,39 @@ def run_models(models: list[Model]) -> list[Result]:
     return results
 
 
+def side_by_side(results: list[Result]) -> tuple[list[str], list[tuple[str, list[float | None], bool]]]:
+    """Compare areas: (area names, [(measure, value per area, is it a share?)]). Existing networks only; empty for fewer than two."""
+    areas = [r for r in results if r.summary["kind"] == "existing"]
+    if len(areas) < 2:
+        return [], []
+
+    def count(code: str, r: Result) -> int:
+        return sum(f.count for f in r.findings if f.code == code)
+
+    def duty(r: Result, at: float) -> float | None:
+        ids = {d.breaker_id for d in r.duty if d.quantity == "breaking"}
+        return len({d.breaker_id for d in r.duty if d.quantity == "breaking" and d.utilisation >= at}) / len(ids) if ids else None
+
+    def over_firm(r: Result) -> float | None:
+        groups = {h.demand_group for h in r.headroom}
+        return len({h.demand_group for h in r.headroom if h.headroom_mva < 0}) / len(groups) if groups else None
+
+    rows: list[tuple[str, list[float | None], bool]] = [
+        ("Nodes", [r.summary["nodes"] for r in areas], False),
+        ("Transformers", [r.summary["transformers"] for r in areas], False),
+        ("Breakers", [r.summary["breakers"] for r in areas], False),
+        ("Demand groups", [r.summary["demand_groups"] for r in areas], False),
+        (f"Breakers at {DUTY_ATTENTION:.0%} or more of breaking rating", [duty(r, DUTY_ATTENTION) for r in areas], True),
+        ("Breakers at 100% or more of breaking rating", [duty(r, 1) for r in areas], True),
+        ("Demand groups above firm capacity", [over_firm(r) for r in areas], True),
+        ("Fault results that don't match their source impedance", [count("FL-001", r) / len(r.faults) if r.faults else None for r in areas], True),
+    ]
+    kinds = list(dict.fromkeys(u.what for r in areas for u in r.usability))
+    rows += [(f"Usable: {k[0].lower() + k[1:]}", [next((u.share for u in r.usability if u.what == k), None) for r in areas], True) for k in kinds]
+    names = [r.summary["licence_area"] or r.summary["model"] for r in areas]
+    return (names if len(set(names)) == len(names) else [r.summary["model"] for r in areas]), rows
+
+
 __all__ = ["Finding", "DutyRow", "HeadroomRow", "TransformerRow", "LineRow", "FaultRow", "UsabilityRow", "Result", "check_model",
-           "run_all", "run_models", "switchgear_duty", "demand_headroom", "transformer_table",
+           "run_all", "run_models", "side_by_side", "switchgear_duty", "demand_headroom", "transformer_table",
            "line_table", "fault_table", "base_voltages"]

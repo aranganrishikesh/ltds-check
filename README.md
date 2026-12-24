@@ -40,7 +40,7 @@ learning from real networks, and network operators checking their own publicatio
 ```sh
 pip install git+https://github.com/aranganrishikesh/ltds-check
 ltds-check path/to/ltds-cim-area.zip            # a zip (nested zips are fine), a folder or .xml files
-ltds-check *.zip -o report --existing-only      # several areas, skip future-year models
+ltds-check *.zip -o report --existing-only      # several areas side by side, skip future-year models
 ```
 
 Requires Python 3.10 or newer and nothing else. Output goes to `ltds-check-report/`:
@@ -97,7 +97,7 @@ or a data request first.
 | SP Energy Networks | Central and Southern Scotland, Merseyside and North Wales | SPEN's LTDS page |
 | Electricity North West | North West England | ENWL's LTDS page |
 
-ltds-check was developed on NGED's West Midlands model (November 2026). It also reads the class names
+ltds-check has been run on NGED's West Midlands and East Midlands models (November 2026). It also reads the class names
 in Ofgem's 2024 profile where they differ from NGED's files, but hasn't yet been run on other
 operators' publications. Reports are very welcome: open an issue with what worked and what didn't.
 

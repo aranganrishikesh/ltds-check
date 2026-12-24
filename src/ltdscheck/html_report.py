@@ -6,7 +6,7 @@ import math
 from collections import defaultdict
 
 from . import __version__
-from .checks import DUTY_ATTENTION, Result
+from .checks import DUTY_ATTENTION, Result, side_by_side
 
 LABEL = {"error": "Error", "warning": "Check", "info": "Info"}
 CLASS_NAMES = {"Substation": "substation", "PowerTransformer": "transformer", "ACLineSegment": "line section", "Breaker": "breaker",
@@ -318,6 +318,26 @@ def _changes(r: Result) -> str:
     return f'<h3>Changes from {_e(c.against)}</h3><ul class="changes">{"".join(items)}</ul>{ratings}{table}'
 
 
+def _areas(results: list[Result]) -> str:
+    names, measures = side_by_side(results)
+    if not names:
+        return ""
+
+    def cell(v: float | None, share: bool) -> str:
+        if v is None:
+            return "<td class=r></td>"
+        if not share:
+            return f"<td class=r>{v:,.0f}</td>"
+        text = "100%" if v >= 1 else f"{min(100 * v, 99.9):.1f}%"
+        return f'<td class=r>{text}<span class="meter" aria-hidden="true"><i style="width:{100 * v:.1f}%"></i></span></td>'
+
+    head = "".join(f"<th class=r>{_e(n)}</th>" for n in names)
+    body = "".join(f"<tr><td>{_e(what)}</td>{''.join(cell(v, share) for v in values)}</tr>" for what, values, share in measures)
+    return (f'<section id="areas"><h2>Areas side by side</h2><p class="muted">Existing networks. A difference can come from how each area is '
+            f'modelled or recorded as much as from the network itself.</p><div class="wrap areas" tabindex="0"><table><thead><tr><th></th>{head}</tr></thead>'
+            f'<tbody>{body}</tbody></table></div></section>')
+
+
 def _model(r: Result, i: int) -> str:
     s = r.summary
     meta = " · ".join(filter(None, (f"published {s['created'][:10]}" if s["created"] else "", f"{s['nodes']:,} nodes", f"{s['line_sections']:,} line sections",
@@ -346,6 +366,7 @@ path.base,circle.base{fill:var(--base)}path.over,circle.over{fill:var(--over)}ci
 #tip{position:fixed;z-index:9;pointer-events:none;background:var(--panel);color:var(--on);padding:8px 10px;border-radius:4px;font-size:13px;white-space:pre-line;max-width:320px;display:none}
 .usability{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:4px 16px}.usability li{display:grid;grid-template-columns:minmax(150px,280px) 1fr 110px;gap:16px;align-items:center;padding:8px 0}.usability li+li{border-top:1px solid var(--grid)}
 .meter{height:8px;background:var(--grid);border-radius:4px;overflow:hidden}.meter i{display:block;height:100%;background:var(--base)}
+.wrap.areas{background:var(--card);max-height:none}.areas .meter{display:block;height:4px;margin:2px 0 0 auto;max-width:120px}
 .findings li{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:12px 16px;margin:8px 0}.fh{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
 .badge{font-size:12px;font-weight:650;border-radius:3px;padding:1px 7px;border:1px solid var(--info)}.error .badge{background:var(--hot);border-color:var(--over)}.warning .badge{background:var(--warm);border-color:var(--lamp)}
 code{font:12.5px ui-monospace,Consolas,monospace;color:var(--ink2)}.fh .count{margin-left:auto}.count{font-variant-numeric:tabular-nums;font-weight:600}.findings p{max-width:90ch}.changes li{padding:4px 0}
@@ -378,7 +399,8 @@ const keyed=rows.map(r=>[val(r),r]);keyed.sort(([a],[b])=>a===null?(b===null?0:1
 
 
 def to_html(results: list[Result]) -> str:
-    nav = "".join(f'<a href="#m{i}">{_e(r.summary["model"])}</a>' for i, r in enumerate(results)) if len(results) > 1 else ""
+    areas = _areas(results)
+    nav = ('<a href="#areas">Side by side</a>' if areas else "") + "".join(f'<a href="#m{i}">{_e(r.summary["model"])}</a>' for i, r in enumerate(results)) if len(results) > 1 else ""
     demo = any(r.summary["licence_area"] == "DEMO" for r in results)
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -388,7 +410,7 @@ def to_html(results: list[Result]) -> str:
 <p>{"<b>This is an invented network, not a real one.</b> " if demo else ""}These checks use only what the network operator published. A finding is a question to ask the
 operator, not proof of a problem, and no substitute for their own studies. <a href="https://github.com/aranganrishikesh/ltds-check/blob/main/docs/CHECKS.md" target="_blank" rel="noopener">What each check means</a></p>
 {f"<nav>{nav}</nav>" if nav else ""}</div></header>
-<main>{''.join(_model(r, i) for i, r in enumerate(results))}
+<main>{areas}{''.join(_model(r, i) for i, r in enumerate(results))}
 <p class="muted">Made with ltds-check {__version__}.</p></main>
 <script>{JS}</script></body></html>
 """

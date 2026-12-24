@@ -3,7 +3,12 @@
 ## [Unreleased]
 ### Added
 - Future models: equipment whose rating changes, in the report, `*-rating-changes.csv`, JSON and Markdown.
+- Several areas at once: a side-by-side comparison in the report, `areas-side-by-side.csv`, JSON and Markdown.
+- Fault results that don't match their source impedance (FL-001) say which substations they cluster at.
 - Line ratings by season, with length, impedance and where each end connects.
+
+### Changed
+- Examples of high switchgear duty show the worst breaker at each substation, not several from one.
 
 ### Fixed
 - Equipment that comes back under a new id was reported as both removed and added. It is now matched by name.

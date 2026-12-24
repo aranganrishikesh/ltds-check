@@ -7,7 +7,7 @@ import json
 import os
 
 from . import __version__
-from .checks import DUTY_ATTENTION, Result
+from .checks import DUTY_ATTENTION, Result, side_by_side
 from .html_report import to_html
 
 SEV_LABEL = {"error": "Error", "warning": "Check", "info": "Info"}
@@ -54,7 +54,9 @@ TABLES = (("switchgear-duty", "duty", _duty_dict), ("demand-headroom", "headroom
 
 
 def to_json(results: list[Result]) -> dict:
+    names, measures = side_by_side(results)
     return {"tool": "ltds-check", "version": __version__,
+            "side_by_side": [{"measure": what, "share": share, **dict(zip(names, values, strict=True))} for what, values, share in measures],
             "models": [{"summary": r.summary, "findings": [dataclasses.asdict(f) for f in r.findings],
                         **{name.replace("-", "_"): [conv(x) for x in getattr(r, attr)]
                            for name, attr, conv in TABLES},
@@ -63,11 +65,25 @@ def to_json(results: list[Result]) -> dict:
                        for r in results]}
 
 
+def show(value: float | None, share: bool) -> str:
+    """A side-by-side value as text. Nothing short of all of them reads as 100%."""
+    if value is None:
+        return ""
+    if not share:
+        return f"{value:,.0f}"
+    return "100%" if value >= 1 else f"{min(100 * value, 99.9):.1f}%"
+
+
 def to_markdown(results: list[Result]) -> str:
     """A short summary, for issues, pull requests and CI job summaries."""
     def cell(x) -> str:
         return str(x).replace("|", "\\|").replace("<", "&lt;").replace("\n", " ")
     out = ["# ltds-check summary", ""]
+    names, measures = side_by_side(results)
+    if names:
+        out += ["## Areas side by side", "", "| | " + " | ".join(map(cell, names)) + " |", "| --- |" + " ---: |" * len(names)]
+        out += [f"| {cell(what)} | " + " | ".join(show(v, share) for v in values) + " |" for what, values, share in measures]
+        out.append("")
     for r in results:
         s = r.summary
         out += [f"## {cell(s['model'])}", "",
@@ -107,6 +123,14 @@ def write(results: list[Result], outdir: str, formats=("html", "json", "csv")) -
     if "md" in formats:
         save("ltds-check.md", to_markdown(results))
     if "csv" in formats:
+        names, measures = side_by_side(results)
+        if names:
+            p = os.path.join(outdir, "areas-side-by-side.csv")
+            with open(p, "w", newline="", encoding="utf-8-sig") as fh:
+                w = csv.writer(fh)
+                w.writerow(["measure", *map(_csv_safe, names)])
+                w.writerows([what, *(_round(v, 4) for v in values)] for what, values, _share in measures)
+            written.append(p)
         used: set[str] = set()
         for r in results:
             tag = base = _slug(r.summary["model"])

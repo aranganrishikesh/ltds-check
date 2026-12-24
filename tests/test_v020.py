@@ -256,6 +256,39 @@ def test_items_sharing_a_name_are_not_paired(tmp_path):
     assert c.added == c.removed == {"Substation": ["Twin", "Twin"]}
 
 
+# ---- several areas
+
+def test_areas_side_by_side(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    for d in (a, b):
+        d.mkdir()
+        write_model(d, **{k[:-4]: v if d is a else v.replace(b"LicenceAreaKind.TEST", b"LicenceAreaKind.OTHER") for k, v in files().items() if "FUTURE" not in k})
+    results = lc.run_models(lc.load(str(a), str(b)))
+    names, rows = lc.side_by_side(results)
+    values = {what: v for what, v, _share in rows}
+    assert names == ["OTHER", "TEST"]
+    assert values["Breakers"] == [2, 2]
+    assert values["Breakers at 100% or more of breaking rating"] == [1.0, 1.0]   # breaker 2 has no published duty
+    assert values["Demand groups above firm capacity"] == [1.0, 1.0]
+    write(results, str(tmp_path / "out"), ("html", "csv", "md", "json"))
+    assert "Areas side by side" in (tmp_path / "out" / "ltds-check.html").read_text(encoding="utf-8")
+    assert (tmp_path / "out" / "areas-side-by-side.csv").read_text(encoding="utf-8-sig").startswith("measure,OTHER,TEST")
+    assert "| Breakers | 2 | 2 |" in (tmp_path / "out" / "ltds-check.md").read_text(encoding="utf-8")
+
+
+def test_one_area_has_no_side_by_side(demo):
+    assert lc.side_by_side(demo) == ([], [])
+
+
+def test_findings_say_where_they_are(tmp_path, demo):
+    f = files()
+    f["SCR.xml"] = f["SCR.xml"].replace(b">36.0<", b">60.0<")
+    write_model(tmp_path, **{k[:-4]: v for k, v in f.items()})
+    assert "Most are at: Alpha 33/11kV (1)." in by_code(lc.run_models(lc.load(str(tmp_path)))[0])["FL-001"].detail
+    places = [e["substation"] for e in by_code(demo[1])["DUTY-B"].examples]
+    assert len(places) == len(set(places)) > 1
+
+
 # ---- demo network
 
 def test_demo_network(demo):

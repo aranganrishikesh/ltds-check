@@ -89,6 +89,13 @@ Ratings are compared for transformers and lines (lowest seasonal limit) and brea
 rating), where both models publish them. A future file that isn't a full network model (fewer than half the
 nodes of the existing one) is used for the demand forecast but not compared.
 
+## Areas side by side
+
+When existing models for two or more areas are checked together, the report compares them. Shares are of the
+items that could be assessed: breakers with a published fault level and rating, demand groups with a load and a
+firm capacity, nodes with a fault result. Areas can differ because of how they are modelled or recorded, so a
+higher share is not a ranking of the networks.
+
 ## Fault-result consistency (FL-000, FL-001)
 
 From the published source resistance R and reactance X at a node:
