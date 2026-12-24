@@ -11,6 +11,8 @@
 - Examples of high switchgear duty show the worst breaker at each substation, not several from one.
 
 ### Fixed
+- False alarms found on NGED's South Wales and South West models: equivalent branches that join voltages (TOPO-003),
+  sections supplied across a boundary with another network (TOPO-001) and voltage regulators (TX-004).
 - Equipment that comes back under a new id was reported as both removed and added. It is now matched by name.
 
 ## [0.2.0] - 2026-12-24

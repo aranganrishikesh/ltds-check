@@ -232,11 +232,16 @@ def check_references(model: Model) -> list[Finding]:
 
 def check_topology(model: Model, topo: Topology) -> list[Finding]:
     out = []
-    dead = [s for s in topo.sections if not topo.infeeds.get(s)]
+    # A section that reaches a boundary point is supplied from the network next door, which isn't in this model
+    boundary = {topo.section_of.get(a.get("BoundaryPoint.ConnectivityNode", "")) for _k, a in model.of("BoundaryPoint")}
+    unfed = [s for s in topo.sections if not topo.infeeds.get(s)]
+    dead = [s for s in unfed if s not in boundary]
+    across = len(unfed) - len(dead)
     sizes = sorted((len(v) for v in topo.sections.values()), reverse=True)
     out.append(Finding("TOPO-000", INFO, "Network sections",
                        f"{len(topo.sections)} sections with normally open switches open "
-                       f"({sum(topo.open_switches.values())} open switches). Largest sections: {sizes[:5]} nodes.",
+                       f"({sum(topo.open_switches.values())} open switches). Largest sections: {sizes[:5]} nodes."
+                       + (f" {across} supplied only across a boundary with another network." if across else ""),
                        len(topo.sections)))
     if dead:
         nodes = [n for s in dead for n in topo.sections[s]]
@@ -393,7 +398,8 @@ def check_transformers(model: Model, topo: Topology, rows: list[TransformerRow])
                            "so they are used for the ratings and percentage impedances in this report.", len(differ),
                            [{"transformer": r.transformer, "substation": r.substation, "ratedS_MVA": r.rated_s_mva,
                              "limit_MVA": round(r.limit_mva, 2)} for r in differ[:10]]))
-    odd = [r for r in rows if r.z_percent and r.limit_mva and not (TX_Z_PERCENT[0] <= r.z_percent <= TX_Z_PERCENT[1])]
+    # 33/33 kV units and the like are voltage regulators, whose impedance is normally well under 1%
+    odd = [r for r in rows if r.z_percent and r.limit_mva and r.hv_kv > 1.05 * r.lv_kv and not (TX_Z_PERCENT[0] <= r.z_percent <= TX_Z_PERCENT[1])]
     if odd:
         out.append(Finding("TX-004", WARNING, "Transformer impedance outside the usual range",
                            f"Impedance on the transformer's own rating is outside {TX_Z_PERCENT[0]:g}-{TX_Z_PERCENT[1]:g}%. "

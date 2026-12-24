@@ -153,6 +153,37 @@ def test_missing_reference_and_voltage_conflict(tmp_path):
     assert f["LINE-005"].count == 2
 
 
+def test_equivalent_branches_may_join_voltages(tmp_path):
+    """NGED South Wales links its supply points with equivalent branches between 33, 66 and 132 kV."""
+    f = files()
+    extra = (obj("EquivalentBranch", "eq", "33/11kV equivalent", ConductingEquipment__BaseVoltage="#bv33")
+             + term("eq1", "eq", "n5", 1) + term("eq2", "eq", "n1", 2))
+    f["EQ.xml"] = f["EQ.xml"].replace(b"</rdf:RDF>", extra.encode() + b"</rdf:RDF>")
+    write_model(tmp_path, **{k[:-4]: v for k, v in f.items()})
+    r = lc.run_models(lc.load(str(tmp_path)))[0]
+    assert "TOPO-003" not in by_code(r) and r.faults[0].kv == 11.0
+
+
+def test_section_fed_across_a_boundary_is_not_an_error(tmp_path):
+    f = files()
+    point = '<eu:BoundaryPoint rdf:ID="_bp"><eu:BoundaryPoint.ConnectivityNode rdf:resource="#_n4"/></eu:BoundaryPoint>'
+    f["EQ.xml"] = f["EQ.xml"].replace(b"</rdf:RDF>", point.encode() + b"</rdf:RDF>")
+    write_model(tmp_path, **{k[:-4]: v for k, v in f.items()})
+    codes = by_code(lc.run_models(lc.load(str(tmp_path)))[0])
+    assert "TOPO-001" not in codes and "1 supplied only across a boundary" in codes["TOPO-000"].detail
+
+
+def test_low_impedance_is_expected_of_a_regulator(tmp_path):
+    for d, lv in ((tmp_path / "tx", b"11.0"), (tmp_path / "regulator", b"33.0")):
+        d.mkdir()
+        f = files()
+        f["EQ.xml"] = f["EQ.xml"].replace(b"PowerTransformerEnd.x>10.89<", b"PowerTransformerEnd.x>0.6<").replace(
+            b"ratedU>11.0<", b"ratedU>" + lv + b"<").replace(b"nominalVoltage>11.0<", b"nominalVoltage>" + lv + b"<")
+        write_model(d, **{k[:-4]: v for k, v in f.items()})
+    assert "TX-004" in by_code(lc.run_models(lc.load(str(tmp_path / "tx")))[0])
+    assert "TX-004" not in by_code(lc.run_models(lc.load(str(tmp_path / "regulator")))[0])
+
+
 # ---- fault levels
 
 def test_fault_level_table(mini):

@@ -7,9 +7,9 @@ asking about", not "wrong". Thresholds are deliberately wide so that a finding i
 | --- | --- | --- | --- |
 | REF-001 | error | References to equipment, nodes, containers or voltages that aren't in the model | Parts of the network can't be connected up; often a profile that wasn't downloaded |
 | TOPO-000 | info | How many separate network sections there are with normally open switches open | GB distribution networks run as separate groups behind each grid supply point; this is a sanity check on the count |
-| TOPO-001 | error | Sections with no equivalent injection (no grid infeed) | Nothing supplies them in the normal running arrangement: a missing infeed, or a switch wrongly marked open |
+| TOPO-001 | error | Sections with no equivalent injection (no grid infeed) | Nothing supplies them in the normal running arrangement: a missing infeed, or a switch wrongly marked open. Sections that reach a boundary point are left out, as the network next door supplies them |
 | TOPO-002 | warning | Branches or switches connected at one end only | They should join two nodes |
-| TOPO-003 | error | Nodes where lines, switches or busbars of different nominal voltages meet | Only a transformer can join two voltages, so studies would use the wrong base |
+| TOPO-003 | error | Nodes where lines, switches or busbars of different nominal voltages meet | Only a transformer can join two voltages, so studies would use the wrong base. Equivalent branches are left out: they stand in for a network that isn't modelled |
 | LINE-001 | warning | Line sections with no length or zero length | Per-km checks can't be made |
 | LINE-002 | error | Missing r or x, x ≤ 0, or r < 0 | Non-physical impedance breaks any study |
 | LINE-003 | warning | Positive-sequence reactance outside 0.02–0.6 Ω/km | 11–132 kV cables are roughly 0.07–0.15 Ω/km and overhead lines 0.3–0.45 Ω/km. Values far outside usually mean a length in metres, or a whole-circuit impedance |
@@ -18,7 +18,7 @@ asking about", not "wrong". Thresholds are deliberately wide so that a finding i
 | TX-001 | warning | More than 90% of transformer windings share one ratedS | Usually the study's calculation base (often 100 MVA), not nameplate ratings. Percentage impedance worked out from it is wrong |
 | TX-002 | error | Windings without rated voltage or reactance | Transformer impedance unknown |
 | TX-003 | info | Transformers whose ratedS is outside the range of their operational limits (5% margin) | The limits are normally the usable rating, so the report uses those |
-| TX-004 | warning | Impedance outside 3–60% on the transformer's own rating | GB grid and primary transformers are mostly 10–30%. Usually an impedance on the wrong base |
+| TX-004 | warning | Impedance outside 3–60% on the transformer's own rating | GB grid and primary transformers are mostly 10–30%. Usually an impedance on the wrong base. Voltage regulators (the same voltage on both sides) are left out |
 | TX-005 | error | Winding rated voltage more than 20% from its node's nominal voltage | Swapped windings or a wrong connection |
 | SW-001 | warning | Switch continuous ratings of 1 A or less | Placeholder values; don't use them for thermal studies |
 | SW-002 | warning | Breaker making rating outside 2.4–2.8 × breaking rating | IEC 62271-100 sets making current at 2.5 × breaking (50 Hz), 2.6–2.7 for 60 Hz or high X/R. Making duty for these breakers is marked as based on a suspect rating and left out of DUTY-M |

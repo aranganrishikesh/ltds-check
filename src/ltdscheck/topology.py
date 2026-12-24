@@ -10,6 +10,8 @@ from .model import Model
 SWITCH_CLASSES = {"Breaker", "Disconnector", "LoadBreakSwitch", "Switch", "Fuse", "Jumper", "Recloser", "Sectionaliser"}
 BRANCH_CLASSES = {"ACLineSegment", "SeriesCompensator", "EquivalentBranch", "WireSegment"}
 INFEED_CLASSES = {"EquivalentInjection", "ExternalNetworkInjection", "EnergySource"}
+# Stand-ins for a network that isn't modelled. They may join different voltages, so they can't say what a node's voltage is.
+EQUIVALENT_CLASSES = {"EquivalentBranch"}
 MAX_SWITCH_HOPS = 8  # how far to look through switches for the substation a breaker belongs to
 
 
@@ -110,7 +112,7 @@ def build(model: Model) -> Topology:
     node_voltage: dict[str, float] = {}
     claimed: dict[str, set[float]] = defaultdict(set)
     for eq, ts in terminals.items():
-        if model.classes.get(eq) == "PowerTransformer":
+        if model.classes.get(eq) == "PowerTransformer" or model.classes.get(eq) in EQUIVALENT_CLASSES:
             continue  # joins two voltages, so it can't say which one a node has
         a = model.get(eq)
         u = bv.get(a.get("ConductingEquipment.BaseVoltage", "")) or vl.get(a.get("Equipment.EquipmentContainer", ""))
